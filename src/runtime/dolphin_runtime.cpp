@@ -36,6 +36,7 @@
 #include "VideoCommon/VideoConfig.h"
 #include "automation_protocol.hpp"
 #include "dolphin_runtime_internal.hpp"
+#include "fps_counter.hpp"
 #include "game_border.hpp"
 #include "game_menu.hpp"
 #include "game_menu_controls.hpp"
@@ -87,18 +88,18 @@ std::mutex s_runtime_mutex;
 bool s_runtime_active = false;
 Platform *s_platform = nullptr;
 std::string s_window_title;
-bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
 u64 s_previous_net_wait_ns = 0;
 double s_net_wait_ms_per_second = 0.0;
 std::chrono::steady_clock::time_point s_previous_net_wait_sample;
 
-std::string FormatWindowTitle(const std::string &title, double fps) {
-  if (!std::isfinite(fps) || fps < 0.0)
-    fps = 0.0;
+// The game window's title: the game's, and in a Netplay match how long this
+// player waits for the others' input. The FPS show over the picture instead
+// (fps_counter.hpp), where a fullscreen game shows them too.
+std::string FormatWindowTitle(const std::string &title) {
   const auto now = std::chrono::steady_clock::now();
-  std::string formatted_title = fmt::format("{} | {:.1f} FPS", title, fps);
+  std::string formatted_title = title;
   const NetPlay::InputWaitTelemetry telemetry =
       NetPlay::NetPlayClient::GetInputWaitTelemetry();
   if (!telemetry.active) {
@@ -441,10 +442,8 @@ void Host_UpdateTitle(const std::string &) {
     return;
 
   std::string title = s_window_title;
-  if (s_show_fps_in_title &&
-      s_platform->GetWindowSystemInfo().type != WindowSystemType::Headless)
-    title = FormatWindowTitle(
-        title, Core::System::GetInstance().GetPerfMetrics().GetFPS());
+  if (s_platform->GetWindowSystemInfo().type != WindowSystemType::Headless)
+    title = FormatWindowTitle(title);
   s_platform->SetTitle(title);
 }
 void Host_UpdateDisasmDialog() {}
@@ -941,6 +940,10 @@ struct Runtime::Impl {
   // The menu opened over the game (config.menu), drawn by menu_hook.
   std::unique_ptr<detail::GameMenu> menu;
   Common::EventHook menu_hook;
+  // The FPS counter in a corner of the picture (config.fps_counter), drawn
+  // by fps_hook; the menu's Quick settings move it.
+  detail::FpsCounter fps_counter;
+  Common::EventHook fps_hook;
 #if MODERNGEKKO_HAS_PULSE
   // The game's volume, which Dolphin's PulseAudio backend leaves out.
   std::unique_ptr<detail::PulseStreamVolume> pulse_volume;
@@ -974,17 +977,28 @@ void SetBootSessionData(std::unique_ptr<BootSessionData> boot_session_data) {
   s_boot_session_data = std::move(boot_session_data);
 }
 
-void ApplyAspectRatio(AspectRatio aspect_ratio, int custom_width, int custom_height) {
+int AspectModeOf(AspectRatio aspect_ratio, bool bordered) {
+  // Everything but a custom shape fills the window (so no bars beside the
+  // picture), each player's in its own shape; but a 4:3 game with a border
+  // keeps its 4:3, so the border shows in the bars beside it. That is
+  // Dolphin's Auto, the shape the game draws in: 4:3 here, and in Netplay,
+  // where the host's 16:9 or 4:3 is the one played, still the right shape
+  // when the host chose 16:9 (with no bars, so no border, on a 16:9 screen).
+  if (aspect_ratio == AspectRatio::Custom)
+    return static_cast<int>(AspectMode::Custom);
+  if (aspect_ratio == AspectRatio::Standard && bordered)
+    return static_cast<int>(AspectMode::Auto);
+  return static_cast<int>(AspectMode::Stretch);
+}
+
+void ApplyAspectRatio(AspectRatio aspect_ratio, int custom_width, int custom_height,
+                      bool bordered) {
   // The Wii's 16:9 setting decides what the game draws. Netplay replaces the
   // system setting with the host's.
   Config::SetBase(Config::SYSCONF_WIDESCREEN,
                   aspect_ratio != AspectRatio::Standard);
-  // Everything but a custom shape fills the window (so no bars beside the
-  // picture), each player's in its own shape.
-  const bool fill = aspect_ratio != AspectRatio::Custom;
-  Config::SetBase(Config::GFX_ASPECT_RATIO, aspect_ratio == AspectRatio::Custom ? AspectMode::Custom
-                                            : fill                             ? AspectMode::Stretch
-                                                                               : AspectMode::Auto);
+  Config::SetBase(Config::GFX_ASPECT_RATIO,
+                  static_cast<AspectMode>(AspectModeOf(aspect_ratio, bordered)));
   // Custom: the picture's shape. Dolphin takes it relative to the game's own
   // 4:3 output, as it does for 16:9.
   const bool custom = aspect_ratio == AspectRatio::Custom && custom_width > 0 && custom_height > 0;
@@ -1157,7 +1171,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
   detail::ApplyAspectRatio(impl->config.graphics.aspect_ratio,
                            impl->config.graphics.custom_aspect_width,
-                           impl->config.graphics.custom_aspect_height);
+                           impl->config.graphics.custom_aspect_height,
+                           !impl->config.graphics.border_id.empty());
   const std::vector<std::string> audio_backends =
       AudioCommon::GetSoundBackends();
   if (impl->config.headless) {
@@ -1244,7 +1259,6 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   s_runtime_active = true;
   s_platform = impl->platform.get();
   s_window_title = impl->title;
-  s_show_fps_in_title = impl->config.show_fps_in_title;
   return {std::unique_ptr<Runtime>(new Runtime(std::move(impl))), {}};
 }
 
@@ -1272,7 +1286,6 @@ Runtime::~Runtime() {
   std::lock_guard lock(s_runtime_mutex);
   s_platform = nullptr;
   s_window_title.clear();
-  s_show_fps_in_title = true;
   s_runtime_active = false;
 }
 
@@ -1428,8 +1441,18 @@ RuntimeRunResult Runtime::Run() {
         impl->border->Replace(value.empty() || folder.empty()
                                   ? nullptr
                                   : detail::GameBorderOverlay::Create(folder, value));
+        // A border keeps the 4:3 game in its shape, with bars for it; none
+        // lets it fill the window again.
+        const auto mode = static_cast<AspectMode>(
+            detail::AspectModeOf(impl->config.graphics.aspect_ratio, !value.empty()));
+        Core::QueueHostJob([mode](Core::System &) {
+          Config::SetBaseOrCurrent(Config::GFX_ASPECT_RATIO, mode);
+        });
         break;
       }
+      case QuickSetting::Kind::FpsCounter:
+        impl->fps_counter.SetCorner(ParseFpsCounterCorner(value));
+        break;
       }
     };
     if (detail::HighResScreenshot *screenshot = m_impl->screenshot.get()) {
@@ -1441,6 +1464,19 @@ RuntimeRunResult Runtime::Run() {
       m_impl->menu_hook = GetVideoEvents().before_present_event.Register(
           [menu = m_impl->menu.get()](const PresentInfo &) { menu->AddToFrame(); });
     }
+    // Hooked even when hidden, so the menu can bring it out; while it is
+    // hidden, or under the open menu, it only notes that it starts over.
+    m_impl->fps_counter.SetCorner(m_impl->config.fps_counter);
+    m_impl->fps_hook = GetVideoEvents().before_present_event.Register(
+        [impl = m_impl.get()](const PresentInfo &) {
+          detail::FpsCounter &counter = impl->fps_counter;
+          if (counter.Corner() == FpsCounterCorner::Hidden ||
+              (impl->menu && impl->menu->IsOpen())) {
+            counter.StartOver();
+            return;
+          }
+          counter.AddToFrame(detail::OverlayFonts(impl->config.menu.release_directory), false);
+        });
   }
   m_impl->present_hook =
       GetVideoEvents().after_present_event.Register([this](const PresentInfo &info) {
@@ -1459,8 +1495,9 @@ RuntimeRunResult Runtime::Run() {
           AutomationLoop(*this, *m_impl, std::move(stop_token));
         });
   }
+  // The title follows a Netplay match's input wait (FormatWindowTitle).
   std::jthread title_thread;
-  if (!m_impl->config.headless && m_impl->config.show_fps_in_title) {
+  if (!m_impl->config.headless) {
     title_thread = std::jthread([](std::stop_token stop_token) {
       while (!stop_token.stop_requested()) {
         Host_UpdateTitle({});
@@ -1501,6 +1538,8 @@ RuntimeRunResult Runtime::Run() {
   mod_sounds.reset();
   memory_watch.reset();
   // Unhooked before Dolphin stops: the video thread calls the hooks until then.
+  // The FPS counter's first: it asks the menu whether it is open.
+  m_impl->fps_hook = {};
   m_impl->menu_hook = {};
   m_impl->border_hook = {};
   const detail::GameMenuChoice menu_choice =

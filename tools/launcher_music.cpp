@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -55,6 +56,18 @@ struct MusicPlayer::Decoder
   };
   std::mutex voices_mutex;
   std::vector<Voice> voices;
+  // The sound that loops (PlayLoop), under voices_mutex: samples to wait
+  // before it starts, and, fading out, how many of the fade are left.
+  struct Loop
+  {
+    std::vector<drmp3_int16> samples;
+    std::size_t at = 0;
+    std::size_t wait = 0;
+    bool fading = false;
+    std::size_t fade_left = 0;
+    std::size_t fade_length = 0;
+  };
+  std::optional<Loop> loop;
 };
 
 #if defined(MODERNGEKKO_HAS_CUBEB)
@@ -147,6 +160,9 @@ void CloseMusic(MusicPlayer::Decoder& decoder)
 // its end.
 long DecodeMusic(MusicPlayer::Decoder& decoder, drmp3_int16* samples, long frames)
 {
+  // Sounds only (Play with no file): no music to read.
+  if (!decoder.vorbis && !decoder.mp3_open)
+    return 0;
   if (decoder.vorbis)
   {
     return stb_vorbis_get_samples_short_interleaved(
@@ -160,6 +176,8 @@ long DecodeMusic(MusicPlayer::Decoder& decoder, drmp3_int16* samples, long frame
 // Back to the music's first frame. False when the file won't seek.
 bool RewindMusic(MusicPlayer::Decoder& decoder)
 {
+  if (!decoder.vorbis && !decoder.mp3_open)
+    return false;
   if (decoder.vorbis)
     return stb_vorbis_seek_start(decoder.vorbis) != 0;
   return drmp3_seek_to_pcm_frame(&decoder.mp3, 0);
@@ -235,6 +253,27 @@ void MixMusic(MusicPlayer::Decoder& decoder, drmp3_int16* samples, long frames)
   std::erase_if(decoder.voices, [](const MusicPlayer::Decoder::Voice& voice) {
     return voice.at >= voice.samples.size();
   });
+  if (decoder.loop)
+  {
+    MusicPlayer::Decoder::Loop& loop = *decoder.loop;
+    const std::size_t waited = std::min(loop.wait, count);
+    loop.wait -= waited;
+    std::size_t length = count - waited;
+    float gain_from = effects_gain;
+    float gain_to = effects_gain;
+    if (loop.fading)
+    {
+      length = std::min(length, loop.fade_left);
+      const float total = static_cast<float>(loop.fade_length);
+      gain_from = effects_gain * static_cast<float>(loop.fade_left) / total;
+      loop.fade_left -= length;
+      gain_to = effects_gain * static_cast<float>(loop.fade_left) / total;
+    }
+    MixLoopInto(samples + waited, length, loop.samples.data(), loop.samples.size(), &loop.at,
+                gain_from, gain_to);
+    if (loop.fading && loop.fade_left == 0)
+      decoder.loop.reset();
+  }
 }
 #endif
 
@@ -357,7 +396,7 @@ bool MusicPlayer::Play(const std::filesystem::path& path, int volume, bool held)
 {
   Stop();
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(path, ec))
+  if (!path.empty() && !std::filesystem::is_regular_file(path, ec))
   {
     std::cerr << "music: no " << text::PathText(path) << '\n';
     return false;
@@ -372,7 +411,14 @@ bool MusicPlayer::Play(const std::filesystem::path& path, int volume, bool held)
   m_decoder->gain = Gain(volume);
   m_decoder->effects_gain = EffectsGain(volume);
   m_decoder->held = held;
-  if (!OpenMusic(*m_decoder, path))
+  if (path.empty())
+  {
+    // Sounds only: silence at 48 kHz stereo, with the sounds mixed in.
+    m_decoder->rate = 48000;
+    m_decoder->channels = 2;
+    m_decoder->held = true;
+  }
+  else if (!OpenMusic(*m_decoder, path))
   {
     std::cerr << "music: can't decode " << text::PathText(path) << '\n';
     CloseMusic(*m_decoder);
@@ -453,6 +499,16 @@ void MusicPlayer::SetVolume(int volume)
 #endif
 }
 
+void MusicPlayer::SetMusicVolume(int volume)
+{
+#if defined(MODERNGEKKO_HAS_CUBEB) || defined(MODERNGEKKO_HAS_PULSE_SIMPLE)
+  if (m_decoder)
+    m_decoder->gain = Gain(volume);
+#else
+  (void)volume;
+#endif
+}
+
 void MusicPlayer::Hold(bool held)
 {
 #if defined(MODERNGEKKO_HAS_CUBEB) || defined(MODERNGEKKO_HAS_PULSE_SIMPLE)
@@ -474,6 +530,42 @@ void MusicPlayer::PlayEffect(const SoundEffect& sound)
     return;
   std::lock_guard lock(m_decoder->voices_mutex);
   m_decoder->voices.push_back(std::move(voice));
+}
+
+void MusicPlayer::PlayLoop(const SoundEffect& sound, double delay)
+{
+  if (!m_decoder || !m_output)
+    return;
+  Decoder::Loop loop;
+  loop.samples = ConvertSound(sound, static_cast<int>(m_decoder->rate),
+                              static_cast<int>(m_decoder->channels));
+  if (loop.samples.empty())
+    return;
+  loop.wait = static_cast<std::size_t>(std::max(0.0, delay) * m_decoder->rate) *
+              m_decoder->channels;
+  std::lock_guard lock(m_decoder->voices_mutex);
+  m_decoder->loop = std::move(loop);
+}
+
+void MusicPlayer::StopLoop(double fade)
+{
+  if (!m_decoder)
+    return;
+  std::lock_guard lock(m_decoder->voices_mutex);
+  if (!m_decoder->loop)
+    return;
+  Decoder::Loop& loop = *m_decoder->loop;
+  if (fade <= 0.0 || loop.wait > 0)
+  {
+    m_decoder->loop.reset();
+    return;
+  }
+  if (loop.fading)
+    return;
+  loop.fading = true;
+  loop.fade_length = std::max<std::size_t>(
+      1, static_cast<std::size_t>(fade * m_decoder->rate) * m_decoder->channels);
+  loop.fade_left = loop.fade_length;
 }
 
 void MusicPlayer::Pause()

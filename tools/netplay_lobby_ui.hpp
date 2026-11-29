@@ -9,6 +9,7 @@
 // the view from the netplay client and server every frame and carries out the
 // actions.
 
+#include "launcher_arcade.hpp"
 #include "launcher_text.hpp"
 #include "launcher_ui.hpp"
 #include "netplay_address.hpp"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -54,6 +56,15 @@ struct LobbyController
   bool enabled = true;  // false when every free seat is already taken
 };
 
+// A line of the lobby's chat: a player's message ("name: message"), yours,
+// or something that happened (someone joined or left).
+struct LobbyChatLine
+{
+  std::string text;
+  bool yours = false;
+  bool event = false;
+};
+
 struct LobbyView
 {
   bool hosting = false;
@@ -75,6 +86,7 @@ struct LobbyView
   bool can_start = false;
   std::string status;  // the last netplay event, such as "Player2 joined"
   std::string error;
+  std::vector<LobbyChatLine> chat;  // oldest first
 };
 
 // What the lobby remembers between frames.
@@ -83,6 +95,8 @@ struct LobbyState
   bool show_addresses = false;  // addresses and codes hidden until asked, for streams
   std::string copied;           // the address or code copied last...
   double copied_at = -1.0e9;    // ...and when, in ImGui::GetTime() seconds
+  std::array<char, 200> chat_input{};  // the message being written
+  std::size_t chat_seen = 0;           // lines shown: more go to the bottom
 };
 
 struct LobbyActions
@@ -90,6 +104,7 @@ struct LobbyActions
   bool toggle_ready = false;
   bool start = false;
   int toggled_controller = -1;  // index into LobbyView::controllers
+  std::string chat;             // a message to send
 };
 
 inline constexpr ImVec4 LOBBY_AMBER(1.0f, 0.75f, 0.3f, 1.0f);
@@ -341,15 +356,176 @@ inline void DrawLobbyTitle(float width, ImFont* bold)
   ImGui::PopFont();
 }
 
+// Speed lines across a part of the window (from min to max), running right
+// like the riders: thin teal streaks, the room's colour, brighter at their
+// head, each in its own lane at its own speed.
+inline void DrawLobbyStreaks(ImDrawList* list, ImVec2 min, ImVec2 max, double seconds,
+                             float scale)
+{
+  static constexpr int STREAKS = 11;
+  const float width = max.x - min.x;
+  const float height = max.y - min.y;
+  if (width <= 0.0f || height <= 0.0f)
+    return;
+  list->PushClipRect(min, max, true);
+  for (int i = 0; i < STREAKS; ++i)
+  {
+    // Lanes and speeds that don't line up: a streak every 1.2 to 2.4 s.
+    const float lane = std::fmod(0.07f + static_cast<float>(i) * 0.618034f, 1.0f);
+    const float period = 1.2f + 0.2f * static_cast<float>((i * 5) % 7);
+    const float length = (110.0f + 30.0f * static_cast<float>((i * 3) % 5)) * scale;
+    const float thick = (i % 3 == 0 ? 2.5f : 1.5f) * scale;
+    const float at = static_cast<float>(std::fmod(seconds / period + i * 0.37, 1.0));
+    const float head = min.x - length + (width + length * 2.0f) * at;
+    const float y = min.y + height * lane;
+    const ImU32 clear = IM_COL32(40, 170, 175, 0);
+    const ImU32 bright = IM_COL32(40, 170, 175, i % 3 == 0 ? 170 : 115);
+    list->AddRectFilledMultiColor(ImVec2(head - length, y), ImVec2(head, y + thick), clear,
+                                  bright, bright, clear);
+  }
+  list->PopClipRect();
+}
+
+// The lobby's title with the title screen's scene: its logo, floating a
+// little, over NETPLAY in dark leaning capitals on a green-yellow band, and
+// what the lobby is for under it, in the open part of the window
+// (`width` x `height` from the cursor), the speed lines running behind.
+inline void DrawLobbyHeading(float width, float height, const LauncherImage& logo, ImFont* bold,
+                             float scale)
+{
+  namespace arcade = frontend::ui::arcade;
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const ImVec2 origin = ImGui::GetCursorScreenPos();
+  const double seconds = ImGui::GetTime();
+  const float base = ImGui::GetStyle().FontSizeBase;
+
+  // The band's and the line's sizes, then the logo as large as the rest
+  // leaves room for.
+  const char* title = "NETPLAY";
+  const std::string subtitle = arcade::Capitals(Tr("Online multiplayer \xC2\xB7 up to 4 players"));
+  float title_size = base * 2.6f;
+  const float widest = width * 0.8f;
+  if (const float wide = arcade::TextSize(bold, title_size, title).x; wide > widest)
+    title_size *= widest / wide;
+  float subtitle_size = base * 0.95f;
+  if (const float wide = arcade::TextSize(bold, subtitle_size, subtitle.c_str()).x; wide > width)
+    subtitle_size *= width / wide;
+  const ImVec2 title_extent = arcade::TextSize(bold, title_size, title);
+  const ImVec2 subtitle_extent = arcade::TextSize(bold, subtitle_size, subtitle.c_str());
+  const float band_height = title_extent.y * 1.05f;
+  const float gap = 10.0f * scale;
+  const float lower = band_height + gap + subtitle_extent.y;
+
+  const ImVec2 part_min = logo.content_min;
+  const ImVec2 part_max = logo.content_max;
+  const float part_aspect =
+      part_max.x > part_min.x ? logo.aspect * (part_max.y - part_min.y) / (part_max.x - part_min.x)
+                              : 0.0f;
+  float logo_width = width * 0.9f;
+  if (part_aspect > 0.0f)
+    logo_width = std::min(logo_width, (height - lower - gap * 2.0f) / part_aspect);
+  const bool with_logo = logo.texture && part_aspect > 0.0f && logo_width >= 120.0f * scale;
+  const float logo_height = with_logo ? logo_width * part_aspect : 0.0f;
+  const float total = logo_height + (with_logo ? gap * 2.0f : 0.0f) + lower;
+  float y = origin.y + std::max(0.0f, (height - total) * 0.5f);
+
+  DrawLobbyStreaks(list, origin, ImVec2(origin.x + width, origin.y + height), seconds, scale);
+  if (with_logo)
+  {
+    // Up and down by 4 pixels every 3.4 seconds, as the title screen's
+    // riders float.
+    const float bob = std::sin(static_cast<float>(seconds) * 6.2831853f / 3.4f) * 4.0f * scale;
+    const float x = origin.x + (width - logo_width) * 0.5f;
+    list->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(logo.texture))),
+                   ImVec2(x, y + bob), ImVec2(x + logo_width, y + bob + logo_height), part_min,
+                   part_max);
+    y += logo_height + gap * 2.0f;
+  }
+  // NETPLAY on its band, centred, the band leaning like the letters.
+  const float pad = title_size * 0.32f;
+  const float band_width = title_extent.x + pad * 2.0f;
+  const float band_x = origin.x + (width - band_width) * 0.5f;
+  arcade::AddLeaningBand(list, ImVec2(band_x, y), ImVec2(band_x + band_width, y + band_height),
+                         arcade::Colour(arcade::CHART), 0.3f);
+  arcade::AddLeaningText(list, bold, title_size,
+                         ImVec2(band_x + pad - title_size * 0.08f,
+                                y + (band_height - title_extent.y) * 0.5f),
+                         arcade::Colour(arcade::INK), title, 0.16f);
+  y += band_height + gap;
+  arcade::AddLeaningText(list, bold, subtitle_size,
+                         ImVec2(origin.x + (width - subtitle_extent.x) * 0.5f, y),
+                         IM_COL32(17, 52, 56, 235), subtitle.c_str(), 0.16f);
+}
+
+// A thin green-yellow edge down the left of the card just begun (BeginChild),
+// as the launcher's description strip and FPS counter have.
+inline void DrawCardEdge(float scale)
+{
+  const ImVec2 min = ImGui::GetWindowPos();
+  const ImVec2 max(min.x + 3.0f * scale, min.y + ImGui::GetWindowHeight());
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  list->PushClipRect(min, ImVec2(min.x + ImGui::GetWindowWidth(), max.y), false);
+  list->AddRectFilled(min, max, ImGui::GetColorU32(LAUNCHER_ACCENT), 14.0f * scale,
+                      ImDrawFlags_RoundCornersLeft);
+  list->PopClipRect();
+}
+
+// The chat, at the cursor, `log_height` of messages (newest at the bottom,
+// yours in the accent colour, players joining and leaving dimmed) and a line
+// to write in: Enter or SEND sends it (LobbyActions::chat).
+inline void DrawLobbyChat(const LobbyView& view, LobbyState& state, LobbyActions& actions,
+                          float log_height)
+{
+  const ImGuiStyle& style = ImGui::GetStyle();
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.22f));
+  ImGui::BeginChild("##chat_log", ImVec2(0.0f, log_height), ImGuiChildFlags_None);
+  ImGui::PushTextWrapPos(0.0f);
+  if (view.chat.empty())
+    ImGui::TextDisabled("%s", Tr("No messages yet."));
+  for (const LobbyChatLine& line : view.chat)
+  {
+    if (line.event)
+      ImGui::TextDisabled("%s", line.text.c_str());
+    else if (line.yours)
+      ImGui::TextColored(LAUNCHER_ACCENT, "%s", line.text.c_str());
+    else
+      ImGui::TextUnformatted(line.text.c_str());
+  }
+  ImGui::PopTextWrapPos();
+  if (view.chat.size() != state.chat_seen)
+  {
+    ImGui::SetScrollHereY(1.0f);
+    state.chat_seen = view.chat.size();
+  }
+  ImGui::EndChild();
+  ImGui::PopStyleColor();
+  const float send_width = ImGui::CalcTextSize(Tr("SEND")).x + style.FramePadding.x * 4.0f;
+  ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - send_width - style.ItemSpacing.x);
+  const bool entered = ImGui::InputTextWithHint("##chat_input", Tr("Write a message"),
+                                                state.chat_input.data(), state.chat_input.size(),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+  if (entered)
+    ImGui::SetKeyboardFocusHere(-1);  // keep writing
+  ImGui::SameLine();
+  const bool clicked = ImGui::Button(Tr("SEND"), ImVec2(send_width, 0.0f));
+  if ((entered || clicked) && state.chat_input[0] != '\0')
+  {
+    actions.chat = state.chat_input.data();
+    state.chat_input.fill('\0');
+  }
+}
+
 // The whole lobby window, filling the SDL window. over_background: a
 // background picture is drawn under it (lobby-background.png), so the
 // window lets it show; the panels keep their colour. on_card: that
-// background is the light one in layers (lobby-background/): its left part
-// is left to be seen, with the lobby's title over it, and the lobby goes on
-// a dark card beside it, where its text can be read.
+// background is a light one (the title screen's scene, or the one in layers,
+// lobby-background/): its left part is left to be seen, with the lobby's
+// title over it, and the lobby goes on a dark card beside it, where its text
+// can be read. logo: with the title screen's scene, the title is its logo
+// over NETPLAY on a band (DrawLobbyHeading) instead of NETPLAY alone.
 inline LobbyActions DrawLobby(const LobbyView& view, LobbyState& state, const LauncherImage& art,
                               ImFont* bold, float scale, bool over_background = false,
-                              bool on_card = false)
+                              bool on_card = false, const LauncherImage* logo = nullptr)
 {
   LobbyActions actions;
   const ImGuiStyle& style = ImGui::GetStyle();
@@ -397,13 +573,42 @@ inline LobbyActions DrawLobby(const LobbyView& view, LobbyState& state, const La
   // picture, stays clear, while the lobby keeps a usable width. The title
   // goes there, over the picture, and not on the card as well.
   bool title_outside = false;
+  bool chat_outside = false;
   if (on_card && !art_drawn)
   {
     const float available = ImGui::GetContentRegionAvail().x;
     const float open = std::min(available * 0.4f, available - 560.0f * scale - gap);
     if (open >= 120.0f * scale)
     {
-      DrawLobbyTitle(open, bold);
+      const ImVec2 column = ImGui::GetCursorPos();
+      const bool chat_beside = open >= 240.0f * scale;
+      const float chat_height = std::min(height * 0.52f, 330.0f * scale);
+      if (logo && logo->texture)
+        DrawLobbyHeading(open, chat_beside ? height - chat_height - gap : height, *logo, bold,
+                         scale);
+      else
+        DrawLobbyTitle(open, bold);
+      // The chat, at the bottom of that part, on a card like the lobby's,
+      // leaving the picture above it.
+      if (chat_beside)
+      {
+        ImGui::SetCursorPos(ImVec2(column.x, column.y + height - chat_height));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.067f, 0.067f, 0.075f, 0.88f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * scale, 12.0f * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14.0f * scale);
+        ImGui::BeginChild("##chat_card", ImVec2(open, chat_height),
+                          ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor();
+        if (logo && logo->texture)
+          DrawCardEdge(scale);
+        ImGui::TextDisabled("%s", Tr("CHAT"));
+        DrawLobbyChat(view, state, actions,
+                      ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
+        ImGui::EndChild();
+        chat_outside = true;
+      }
+      ImGui::SetCursorPos(column);
       ImGui::Dummy(ImVec2(open, height));
       ImGui::SameLine(0.0f, gap);
       title_outside = true;
@@ -429,6 +634,8 @@ inline LobbyActions DrawLobby(const LobbyView& view, LobbyState& state, const La
   if (on_card)
     ImGui::PopStyleVar(2);
   ImGui::PopStyleColor();
+  if (on_card && logo && logo->texture)
+    DrawCardEdge(scale);
 
   const char* role = view.hosting ? Tr("HOST") : Tr("CONNECTED");
   const std::string core = view.hosting
@@ -583,6 +790,15 @@ inline LobbyActions DrawLobby(const LobbyView& view, LobbyState& state, const La
     }
   }
   EndSection();
+
+  // Without room beside the lobby: the chat in it, before the buttons, a few
+  // lines (the lobby scrolls if it must).
+  if (!chat_outside)
+  {
+    BeginSection("##chat", Tr("CHAT"));
+    DrawLobbyChat(view, state, actions, ImGui::GetTextLineHeightWithSpacing() * 4.0f);
+    EndSection();
+  }
 
   // Bottom: Ready (and Start for the host), then the last event or what is
   // still missing, anchored to the bottom of the window when there is room.

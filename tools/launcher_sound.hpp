@@ -1,7 +1,8 @@
 // Short sounds the launcher plays over its music (the game selection screen's:
-// moving, choosing, going back): a WAV file's 16-bit PCM, read whole, and
-// made into the music's own rate and channels when it plays
-// (MusicPlayer::PlayEffect, tools/launcher_music.hpp). Apart from SDL and the
+// moving, choosing, going back), or over and over (the loading sound): a WAV
+// file's 16-bit PCM, read whole, and made into the music's own rate and
+// channels when it plays (MusicPlayer::PlayEffect and PlayLoop,
+// tools/launcher_music.hpp). Apart from SDL and the
 // audio output, so tests/launcher_sound_test.cpp can check it.
 #pragma once
 
@@ -120,6 +121,37 @@ inline std::vector<std::int16_t> ConvertSound(const SoundEffect& sound, int rate
     }
   }
   return out;
+}
+
+// How long a sound lasts, in seconds.
+inline double SoundSeconds(const SoundEffect& sound)
+{
+  if (sound.rate <= 0 || sound.channels <= 0)
+    return 0.0;
+  return static_cast<double>(sound.samples.size() / static_cast<std::size_t>(sound.channels)) /
+         sound.rate;
+}
+
+// Adds `count` samples of a sound that loops (`size` samples) into a block,
+// from *at, back to its start at its end, clipping at the 16-bit range; its
+// gain goes in a straight line from gain_from to gain_to across them. *at is
+// where the sound is after.
+inline void MixLoopInto(std::int16_t* block, std::size_t count, const std::int16_t* sound,
+                        std::size_t size, std::size_t* at, float gain_from, float gain_to)
+{
+  if (size == 0 || count == 0)
+    return;
+  if (*at >= size)
+    *at = 0;
+  const float step = (gain_to - gain_from) / static_cast<float>(count);
+  for (std::size_t i = 0; i < count; ++i)
+  {
+    const float gain = gain_from + step * static_cast<float>(i);
+    const float mixed = static_cast<float>(block[i]) + static_cast<float>(sound[*at]) * gain;
+    block[i] = static_cast<std::int16_t>(std::clamp(mixed, -32768.0f, 32767.0f));
+    if (++*at == size)
+      *at = 0;
+  }
 }
 
 // Adds one sound's next samples into a block of the music, clipping at the

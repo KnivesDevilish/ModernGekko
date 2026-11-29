@@ -8,12 +8,17 @@
 // comment). The pictures are all the same size (the first sets the scene's);
 // positions are in that picture's pixels.
 //   layer <picture> [zoom <z>] [parallax <p>] [bob <b> <seconds>] [appear <from> <to>]
+//         [launch split|logo]
 //       zoom: how much it follows the camera, 0 (not at all, like the far
 //         wall) to 1 (fully), up to 1.5 (nearer than the characters).
 //       parallax: how far it leans with the mouse, in % of the window's width.
 //       bob: it moves up and down by b % of the window's height, once every
 //         `seconds` (a negative b starts the other way).
 //       appear: it fades in between these points of the camera's move, 0 to 1.
+//       launch: what it does when LAUNCH is pressed (launcher_launch.hpp):
+//         split, it opens toward the window's sides from the middle, like
+//         doors, with its grids; logo, it goes down to the middle, and is
+//         the loading screen's logo. The others stay.
 //   grid <across> <along> <x0> <y0> <x1> <y1> <x2> <y2> <x3> <y3> [move <seconds>]
 //        [colour <r> <g> <b> <a>] [width <w>] [fade <start> <end>]
 //        [blend normal|add|light]
@@ -63,6 +68,13 @@ struct TitleLayer
   float bob_seconds = 0.0f;
   float appear_from = -1.0f;  // -1: always there
   float appear_to = -1.0f;
+  enum class Launch
+  {
+    Stay,
+    Split,
+    Logo,
+  };
+  Launch launch = Launch::Stay;
 };
 
 enum class TitleBlend
@@ -264,6 +276,17 @@ inline std::optional<TitleLayout> ParseTitleLayout(std::istream& in)
       else if (key == "appear")
         good = Number(words, layer.appear_from, 0.0f, 1.0f) &&
                Number(words, layer.appear_to, 0.0f, 1.0f) && layer.appear_from < layer.appear_to;
+      else if (key == "launch")
+      {
+        std::string what;
+        good = static_cast<bool>(words >> what);
+        if (what == "split")
+          layer.launch = TitleLayer::Launch::Split;
+        else if (what == "logo")
+          layer.launch = TitleLayer::Launch::Logo;
+        else
+          good = false;
+      }
       else
         good = false;
     }
@@ -564,20 +587,24 @@ inline void GridMesh(const TitleGrid& grid, const Rect& place, float picture_wid
 
 // The opening, in time: the window fades from black to the white title
 // screen (the logo, and "PRESS ANY BUTTON" breathing under it); a press
-// fades the logo, the white gives way to the scene and the music starts, and
+// fades the logo, the white gives way to the scene, the music starts a
+// moment later (after the press's sound), and
 // the camera goes along its points to the whole picture, slowly at first and
-// at the end; then the launcher's pages come in. A second press while the
-// camera moves takes it to the end at once.
+// at the end; the launcher's pages come in over its last half second, slowly,
+// all of them together (the launcher fades the whole interface). A second
+// press while the camera moves takes it to that last half second at once.
 class TitleIntro
 {
 public:
   static constexpr double FADE_IN = 0.9;
   static constexpr double LOGO_OUT = 0.35;
   static constexpr double WHITE_OUT_AT = 0.15;
+  static constexpr double MUSIC_AT = 0.8;  // after the press's sound
   static constexpr double WHITE_OUT = 0.55;
   static constexpr double MOVE_AT = 0.45;
   static constexpr double MOVE = 4.2;
-  static constexpr double PAGES_IN = 0.5;
+  static constexpr double PAGES_EARLY = 0.5;  // the pages start before the move ends
+  static constexpr double PAGES_IN = 0.8;
   static constexpr double PROMPT_PERIOD = 1.6;
 
   // move_seconds: how long the camera's move takes (layout.txt's
@@ -593,10 +620,13 @@ public:
   bool Started() const { return m_has_started; }
   // From the press to the end of the camera's move.
   double End() const { return MOVE_AT + m_move; }
+  // From the press to the pages (the move's last half second goes on under
+  // them).
+  double PagesAt() const { return End() - PAGES_EARLY; }
   // The title screen and the camera's move: the pages aren't drawn.
   bool Active(double now) const
   {
-    return Started() && (!m_has_pressed || now < m_pressed + End());
+    return Started() && (!m_has_pressed || now < m_pressed + PagesAt());
   }
   bool Waiting() const { return Started() && !m_has_pressed; }
 
@@ -611,8 +641,8 @@ public:
       m_pressed = now;
       m_has_pressed = true;
     }
-    else if (now < m_pressed + End())
-      m_pressed = now - End();
+    else if (now < m_pressed + PagesAt())
+      m_pressed = now - PagesAt();
   }
 
   // Black over everything at the very start, 1 to 0.
@@ -634,10 +664,11 @@ public:
       return 1.0f;
     return 1.0f - title_motion::Clamp01(Seconds(now - m_pressed) / Seconds(LOGO_OUT));
   }
-  // The music starts as the scene shows, not on the title screen.
+  // The music starts a moment after the press's sound, not on the title
+  // screen.
   bool Music(double now) const
   {
-    return !Started() || (m_has_pressed && now >= m_pressed + WHITE_OUT_AT);
+    return !Started() || (m_has_pressed && now >= m_pressed + MUSIC_AT);
   }
   // "PRESS ANY BUTTON", breathing while it waits.
   float Prompt(double now) const
@@ -666,7 +697,7 @@ public:
       return 1.0f;
     if (!m_has_pressed)
       return 0.0f;
-    return title_motion::Clamp01(Seconds(now - m_pressed - End()) / Seconds(PAGES_IN));
+    return title_motion::SmoothStep(Seconds(now - m_pressed - PagesAt()) / Seconds(PAGES_IN));
   }
 
 private:

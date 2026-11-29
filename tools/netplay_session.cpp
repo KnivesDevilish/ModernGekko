@@ -5,6 +5,7 @@
 #include "launcher_handoff.hpp"
 #include "launcher_music.hpp"
 #include "launcher_text.hpp"
+#include "launcher_title.hpp"
 #include "launcher_ui.hpp"
 #include "netplay_address.hpp"
 #include "netplay_compatibility.hpp"
@@ -276,9 +277,28 @@ public:
 
   void Update() override {}
 
+  // A chat message from another player ("name[id]: message"), shown as
+  // "name: message"; or a note from Dolphin.
   void AppendChat(const std::string &msg) override {
+    std::string line = msg;
+    const std::size_t colon = line.find("]: ");
+    const std::size_t open = line.rfind('[', colon);
+    if (colon != std::string::npos && open != std::string::npos && open < colon &&
+        std::all_of(line.begin() + static_cast<std::ptrdiff_t>(open) + 1,
+                    line.begin() + static_cast<std::ptrdiff_t>(colon),
+                    [](char c) { return c >= '0' && c <= '9'; }))
+      line.erase(open, colon + 1 - open);
+    AddChat({std::move(line), false, false});
+  }
+
+  // A message this player sent (Dolphin doesn't send it back).
+  void AddOwnChat(const std::string &name, const std::string &message) {
+    AddChat({name + ": " + message, true, false});
+  }
+
+  std::vector<ui::LobbyChatLine> Chat() {
     std::lock_guard lock(m_mutex);
-    m_status = msg;
+    return m_chat;
   }
 
   void OnMsgChangeGame(const NetPlay::SyncIdentifier &,
@@ -296,13 +316,21 @@ public:
   void OnMsgPowerButton() override { StopGame(); }
 
   void OnPlayerConnect(const std::string &player) override {
-    std::lock_guard lock(m_mutex);
-    m_status = Format(Tr("%s joined"), player.c_str());
+    const std::string line = Format(Tr("%s joined"), player.c_str());
+    {
+      std::lock_guard lock(m_mutex);
+      m_status = line;
+    }
+    AddChat({line, false, true});
   }
 
   void OnPlayerDisconnect(const std::string &player) override {
-    std::lock_guard lock(m_mutex);
-    m_status = Format(Tr("%s left"), player.c_str());
+    const std::string line = Format(Tr("%s left"), player.c_str());
+    {
+      std::lock_guard lock(m_mutex);
+      m_status = line;
+    }
+    AddChat({line, false, true});
   }
 
   void OnPadBufferChanged(u32 buffer) override { m_buffer_size = buffer; }
@@ -432,6 +460,15 @@ private:
   std::unique_ptr<BootSessionData> m_boot_data;
   std::string m_error;
   std::string m_status;
+  // The chat, the last CHAT_LINES lines.
+  static constexpr std::size_t CHAT_LINES = 100;
+  std::vector<ui::LobbyChatLine> m_chat;
+  void AddChat(ui::LobbyChatLine line) {
+    std::lock_guard lock(m_mutex);
+    m_chat.push_back(std::move(line));
+    if (m_chat.size() > CHAT_LINES)
+      m_chat.erase(m_chat.begin());
+  }
   u64 m_progress_size = 0;
   u64 m_progress = 0;
 };
@@ -532,10 +569,12 @@ public:
     m_scale = display_scale > 0.0f ? display_scale : 1.0f;
     // The artwork's height sets the window's proportions; a small screen
     // gets a smaller window, and the lobby scrolls if it must. The size
-    // can't be changed after. With the background in layers, 16:9 like its
-    // pictures, and a little larger: the lobby shares it with the picture.
-    const bool layered = fs::exists(ExecutableDirectory() / "Resources" /
-                                    "lobby-background" / "layout.txt");
+    // can't be changed after. With the background in layers, or the title
+    // screen's scene, 16:9 like their pictures, and a little larger: the
+    // lobby shares it with the picture.
+    const fs::path resources = ExecutableDirectory() / "Resources";
+    const bool layered = fs::exists(resources / "lobby-background" / "layout.txt") ||
+                         fs::exists(resources / "title" / LOBBY_SCENE);
     int width = static_cast<int>((layered ? 1200 : 1000) * m_scale);
     int height = static_cast<int>((layered ? 675 : 640) * m_scale);
     SDL_Rect usable{};
@@ -545,8 +584,9 @@ public:
       height = std::min(height, usable.h * 9 / 10);
     }
     TellLauncherWindowOpening();
+    // Hidden until the launcher's loading screen has gone (ShowWhenLauncherGone).
     m_window = SDL_CreateWindow(LOBBY_WINDOW_TITLE, width, height,
-                                SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                                SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
     if (!m_window)
       return false;
     ui::SetWindowIcon(m_window, ExecutableDirectory());
@@ -573,21 +613,43 @@ public:
     ImGui_ImplSDLRenderer3_Init(m_renderer);
     m_art = ui::LoadLauncherImage(m_renderer, release_directory,
                                   "lobby-art.png", "lobby art");
-    // Behind everything: the background in layers (Resources/
+    // Behind everything: the lobby's scene from the title screen's pictures
+    // (Resources/title/lobby.txt: its white room, the grids running, and
+    // its logo beside the lobby); else the background in layers (Resources/
     // lobby-background/, its flag waving as in the PLAY banner) or, without
     // them, the flat picture, with a floor that slides as in the launcher.
-    if (!m_layers.Load(m_renderer,
+    if (!m_scene.Load(m_renderer, release_directory, LOBBY_LAYERS_LARGEST_WIDTH, LOBBY_SCENE,
+                      false) &&
+        !m_layers.Load(m_renderer,
                        release_directory / "Resources" / "lobby-background",
                        LOBBY_LAYERS_LARGEST_WIDTH))
       m_background = ui::LoadLauncherImage(m_renderer, release_directory,
                                            "lobby-background.png",
                                            "lobby background", true);
-    // Resources/lobby-music.ogg (or .mp3) loops while the lobby is open; the
-    // game has its own sound.
+    m_open = true;
+    ShowWhenLauncherGone();
+    // Resources/lobby-music.ogg (or .mp3) loops while the lobby is open (from
+    // when it shows: the launcher's loading sound is over); the game has its
+    // own sound.
     m_music.Play(ui::MusicFile(release_directory / "Resources", "lobby-music"),
                  music_volume);
-    m_open = true;
     return true;
+  }
+
+  // The lobby is ready: the launcher's loading screen may go (after its
+  // least time), and the window shows once it has, so it never covers it
+  // (launcher_handoff.hpp); 45 seconds at most, should the launcher not
+  // say.
+  void ShowWhenLauncherGone() {
+    TellLauncherGameShown();
+    const auto since = std::chrono::steady_clock::now();
+    while (!LauncherSteppedAside() &&
+           std::chrono::steady_clock::now() - since < std::chrono::seconds(45)) {
+      SDL_PumpEvents();
+      SDL_Delay(20);
+    }
+    SDL_ShowWindow(m_window);
+    SDL_RaiseWindow(m_window);
   }
 
   ~LobbyWindow() { Close(); }
@@ -595,12 +657,17 @@ public:
   float Scale() const { return m_scale; }
   ImFont *Bold() const { return m_fonts.bold; }
   const LauncherImage &Art() const { return m_art; }
-  bool HasBackground() const {
-    return m_layers.Loaded() || m_background.texture != nullptr;
+  // The logo the lobby's title shows, with the title screen's scene; none
+  // without it.
+  const LauncherImage *Logo() const {
+    return m_scene.Loaded() ? &m_scene.Logo() : nullptr;
   }
-  // A light background in layers: the lobby goes on a dark card beside the
-  // picture, to be read.
-  bool HasLayeredBackground() const { return m_layers.Loaded(); }
+  bool HasBackground() const {
+    return m_scene.Loaded() || m_layers.Loaded() || m_background.texture != nullptr;
+  }
+  // A light background (the scene, or the one in layers): the lobby goes on
+  // a dark card beside the picture, to be read.
+  bool HasLayeredBackground() const { return m_scene.Loaded() || m_layers.Loaded(); }
 
   void Close() {
     if (!m_open)
@@ -612,6 +679,7 @@ public:
     if (m_art.texture)
       SDL_DestroyTexture(m_art.texture);
     m_art = {};
+    m_scene.Unload();
     m_layers.Unload();
     if (m_background.texture)
       SDL_DestroyTexture(m_background.texture);
@@ -647,14 +715,16 @@ public:
     SDL_SetRenderDrawColor(m_renderer, 8, 8, 9, 255);
     SDL_RenderClear(m_renderer);
     const double now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
-    if (m_layers.Loaded())
+    if (m_scene.Loaded()) {
+      // The whole picture, leaning a little with the mouse.
+      m_scene.TrackMouse(io.MousePos, io.DisplaySize, io.DeltaTime);
+      m_scene.Render(m_renderer, now, 1.0f);
+    } else if (m_layers.Loaded())
       m_layers.DrawCover(m_renderer, now);
     else
       ui::RenderBackground(m_renderer, m_background, now);
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), m_renderer);
     SDL_RenderPresent(m_renderer);
-    // The lobby can be seen: the launcher steps aside.
-    TellLauncherGameShown();
   }
 
 private:
@@ -665,7 +735,10 @@ private:
   // The layers' pictures are shrunk to this width at most (they are made
   // 1920 wide; a 4K screen gets them as they are, scaled up).
   static constexpr float LOBBY_LAYERS_LARGEST_WIDTH = 3840.0f;
+  // The lobby's scene in Resources/title (launcher_title_layout.hpp).
+  static constexpr const char *LOBBY_SCENE = "lobby.txt";
   LauncherImage m_art;
+  ui::TitleScene m_scene;
   ui::LayeredBanner m_layers;
   LauncherImage m_background;
   MusicPlayer m_music{LOBBY_APP_NAME};
@@ -847,17 +920,24 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
     view.can_start = server && server->CanStart();
     view.status = ui.Status();
     view.error = ui.Error();
+    view.chat = ui.Chat();
 
     const LobbyActions actions =
         DrawLobby(view, lobby_state, window.Art(), window.Bold(),
                   window.Scale(), window.HasBackground(),
-                  window.HasLayeredBackground());
+                  window.HasLayeredBackground(), window.Logo());
     if (actions.toggled_controller >= 0 &&
         static_cast<std::size_t>(actions.toggled_controller) < available.size())
       ToggleController(available[actions.toggled_controller], runtime_config,
                        frontend_config, options, client);
     if (actions.toggle_ready)
       client.SetReady(!view.local_ready);
+    if (!actions.chat.empty()) {
+      client.SendChatMessage(actions.chat);
+      ui.AddOwnChat(local_player != players.end() ? local_player->name
+                                                  : std::string(Tr("You")),
+                    actions.chat);
+    }
     if (actions.start && server)
       server->RequestStartGame();
     window.Present();

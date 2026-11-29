@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace moderngekko
@@ -91,6 +92,31 @@ struct AudioSettings
 
 // One row of the in-game menu's Quick settings: the choices it steps
 // through, the one chosen, and what it changes in the running game.
+// Where the FPS counter shows over the game: nowhere, or in a corner.
+enum class FpsCounterCorner
+{
+  Hidden,
+  TopLeft,
+  TopRight,
+  BottomLeft,
+  BottomRight,
+};
+
+// "hidden", "top-left", "top-right", "bottom-left" or "bottom-right", as
+// config.ini and a quick setting's value name them; Hidden for anything else.
+inline FpsCounterCorner ParseFpsCounterCorner(std::string_view text)
+{
+  if (text == "top-left")
+    return FpsCounterCorner::TopLeft;
+  if (text == "top-right")
+    return FpsCounterCorner::TopRight;
+  if (text == "bottom-left")
+    return FpsCounterCorner::BottomLeft;
+  if (text == "bottom-right")
+    return FpsCounterCorner::BottomRight;
+  return FpsCounterCorner::Hidden;
+}
+
 struct QuickSetting
 {
   enum class Kind
@@ -104,6 +130,9 @@ struct QuickSetting
     // value: a border's id in GraphicsSettings::border_folder; none when
     // empty.
     Border,
+    // value: where the FPS counter shows (FpsCounterCorner, as
+    // ParseFpsCounterCorner reads it).
+    FpsCounter,
   };
   struct Choice
   {
@@ -139,6 +168,17 @@ struct AutomationSettings
   std::filesystem::path directory;
 };
 
+// A sound of the in-game menu, which the frontend plays (play_sound).
+enum class GameMenuSound
+{
+  Open,    // the menu opens
+  Move,    // to another row
+  Accept,  // into a page, or a choice taken
+  Back,    // back to the main page, or the menu closes
+  Left,    // a quick setting to its choice before
+  Right,   // or after
+};
+
 // The menu the player opens over the game with the first controller's menu
 // button (src/runtime/game_menu.hpp). It answers to that controller as the
 // player has it set up: the profile in the user's Config folder (profile_file,
@@ -172,6 +212,9 @@ struct GameMenuSettings
   // "GameCube") and its rows. No Controls page without rows.
   std::string controls_title;
   std::vector<GameMenuControl> controls;
+  // The menu's sounds, on the menu's own thread, as the player moves
+  // through it; none when empty.
+  std::function<void(GameMenuSound)> play_sound;
 };
 
 enum class WindowSystem
@@ -215,7 +258,8 @@ struct RuntimeConfig
   // until its first picture, and only from then.
   std::function<void()> window_opening;
   bool allow_interpreter = false;
-  bool show_fps_in_title = true;
+  // The frames per second, small in a corner of the game's picture.
+  FpsCounterCorner fps_counter = FpsCounterCorner::Hidden;
   std::optional<std::string> window_title;
   // Boot straight into a savestate instead of from the title screen.
   std::optional<std::filesystem::path> load_state_path;

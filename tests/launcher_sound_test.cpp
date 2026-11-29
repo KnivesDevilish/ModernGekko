@@ -104,6 +104,36 @@ int main()
       block[1] != 32767 || block[2] != -32768)
     return 9;
 
+  // A loop goes back to its start; its gain goes from one value to the
+  // other across the block (fading out to 0).
+  {
+    std::vector<std::int16_t> loop_block(7, 0);
+    const std::vector<std::int16_t> loop = {100, 200, 300};
+    std::size_t at = 1;
+    MixLoopInto(loop_block.data(), loop_block.size(), loop.data(), loop.size(), &at, 1.0f, 1.0f);
+    if (loop_block != std::vector<std::int16_t>{200, 300, 100, 200, 300, 100, 200} || at != 2)
+      return 10;
+    std::vector<std::int16_t> fading(4, 0);
+    at = 0;
+    MixLoopInto(fading.data(), fading.size(), loop.data(), loop.size(), &at, 1.0f, 0.0f);
+    if (fading != std::vector<std::int16_t>{100, 150, 150, 25} || at != 1)
+      return 11;
+    // Past its end (a shorter sound in its place): from its start.
+    at = 9;
+    std::vector<std::int16_t> one(1, 0);
+    MixLoopInto(one.data(), 1, loop.data(), loop.size(), &at, 1.0f, 1.0f);
+    if (one[0] != 100 || at != 1)
+      return 12;
+  }
+  {
+    SoundEffect second;
+    second.rate = 1000;
+    second.channels = 2;
+    second.samples.assign(3000, 0);
+    if (SoundSeconds(second) != 1.5 || SoundSeconds(SoundEffect{}) != 0.0)
+      return 13;
+  }
+
   std::puts("launcher sound: ok");
   return 0;
 }

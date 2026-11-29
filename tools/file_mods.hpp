@@ -10,6 +10,13 @@
 //               version=1.0
 //               author=Someone
 //               description=One line saying what it changes.
+//               description_es=, description_ja=   (the same, in Spanish
+//                                          and Japanese; optional)
+//               changes=What changed in this version.  (and changes_es=,
+//                                          changes_ja=; optional)
+//               license=GPL-3.0-or-later   (optional)
+//   preview.png or preview.jpg   a picture of the mod (optional): the
+//             launcher's Mods page shows it, 16:9 at its best.
 //   files/    laid out as the game's own files/: each file in it takes the
 //             place of the game's file at the same path, or is added.
 //   textures/ custom textures (src/runtime/texture_mods.hpp): they change
@@ -49,6 +56,13 @@ struct FileMod
   std::string version;
   std::string author;
   std::string description;
+  std::string description_es;  // the description in Spanish and Japanese (optional)
+  std::string description_ja;
+  std::string changes;  // what changed in this version, in English, Spanish, Japanese
+  std::string changes_es;
+  std::string changes_ja;
+  std::string license;
+  std::filesystem::path preview;  // preview.png, .jpg or .jpeg, when there is one
   bool has_files = false;     // a files/ folder
   bool has_textures = false;  // a textures/ folder
   bool has_patches = false;   // a patches.ini
@@ -148,6 +162,18 @@ inline std::optional<FileMod> ReadFileMod(const std::filesystem::path& folder,
       mod.author = std::move(value);
     else if (key == "description")
       mod.description = std::move(value);
+    else if (key == "description_es")
+      mod.description_es = std::move(value);
+    else if (key == "description_ja")
+      mod.description_ja = std::move(value);
+    else if (key == "changes")
+      mod.changes = std::move(value);
+    else if (key == "changes_es")
+      mod.changes_es = std::move(value);
+    else if (key == "changes_ja")
+      mod.changes_ja = std::move(value);
+    else if (key == "license")
+      mod.license = std::move(value);
   }
   if (!IsDiscId(mod.game))
     return fail(FILE_MOD_NO_GAME);
@@ -157,6 +183,14 @@ inline std::optional<FileMod> ReadFileMod(const std::filesystem::path& folder,
   mod.has_patches = fs::is_regular_file(folder / "patches.ini", ec);
   if (!mod.has_files && !mod.has_textures && !mod.has_patches)
     return fail(FILE_MOD_NO_FILES);
+  for (const char* name : {"preview.png", "preview.jpg", "preview.jpeg"})
+  {
+    if (fs::is_regular_file(folder / name, ec))
+    {
+      mod.preview = folder / name;
+      break;
+    }
+  }
   if (mod.name.empty())
     mod.name = mod.id;
   return mod;

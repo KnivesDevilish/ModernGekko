@@ -386,7 +386,9 @@ private:
         ImGui::FocusItem();
         m_focus_after_viewing.clear();
       }
-      const bool highlighted = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+      // Under the mouse, or focused while the keyboard or a gamepad moves the
+      // focus (IsItemHovered() is the focused one then).
+      const bool highlighted = ImGui::IsItemHovered();
       list->AddRectFilled(min, max, IM_COL32(12, 12, 14, 255), rounding);
       Picture& picture = m_thumbnails[file.path];
       if (ImGui::IsItemVisible() && !picture.asked)

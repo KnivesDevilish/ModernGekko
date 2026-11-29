@@ -1,8 +1,9 @@
 // The way from the launcher to the game and back
 // (tools/launcher_transition.hpp): from a page it fades to black first, from
 // the game selection screen it is black at once; the loading screen comes in
-// once it is black and goes when the game can be seen, and only then does the
-// launcher step aside, or after waiting too long. The music fades out
+// once it is black and goes when the game can be seen and it has shown for
+// its least time (its bar full by then), and only then does the launcher step
+// aside, or after waiting too long. The music fades out
 // meanwhile. When the game closes the launcher comes back from as black as
 // it was, and takes input again after.
 #include "launcher_transition.hpp"
@@ -52,31 +53,42 @@ int main()
       !Near(page.MusicLevel(10.0 + GameTransition::MUSIC_FADE), 0.0f))
     return 4;
 
-  // The game seen while still going black: the launcher stays until it is
-  // black and the loading screen has gone (ART_OUT after).
+  // The game seen while still going black: the loading screen still shows
+  // its least time, its bar going to 100%, then goes (ART_OUT).
   GameTransition quick;
   quick.Start(0.0, false);
   quick.GameShown(0.05);
-  if (!quick.IsGameShown() || quick.TimeToHide(0.05 + GameTransition::ART_OUT) ||
-      quick.TimeToHide(GameTransition::LEAVE_LENGTH - 0.01) ||
-      !quick.TimeToHide(GameTransition::LEAVE_LENGTH))
+  const double quick_ready =
+      GameTransition::LEAVE_LENGTH + GameTransition::ART_DELAY + GameTransition::MIN_ART;
+  if (!quick.IsGameShown() || quick.TimeToHide(GameTransition::LEAVE_LENGTH) ||
+      quick.ArtLeaving(quick_ready - 0.01) || !quick.ArtLeaving(quick_ready) ||
+      !Near(quick.ArtAlpha(quick_ready - 0.01), 1.0f) ||
+      quick.TimeToHide(quick_ready + GameTransition::ART_OUT - 0.01) ||
+      !quick.TimeToHide(quick_ready + GameTransition::ART_OUT))
     return 5;
+  if (!(quick.Progress(1.5) > 0.0f && quick.Progress(1.5) < quick.Progress(2.5)) ||
+      !Near(quick.Progress(quick_ready), 1.0f))
+    return 22;
 
-  // From the selection screen: black at once. Seen at 3 s: the loading
-  // screen fades out, and the launcher steps aside ART_OUT later.
+  // From the selection screen: black at once. Seen at 5 s, after the least
+  // time: the loading screen fades out at once, and the launcher steps aside
+  // ART_OUT later; the bar was waiting at 95%.
   GameTransition chosen;
   chosen.Start(0.0, true);
-  if (!chosen.CoversLauncher(0.0) || !Near(chosen.Black(0.0), 1.0f) || chosen.TimeToHide(2.9))
+  if (!chosen.CoversLauncher(0.0) || !Near(chosen.Black(0.0), 1.0f) || chosen.TimeToHide(4.9))
     return 6;
-  chosen.GameShown(3.0);
-  if (!Near(chosen.ArtAlpha(3.0), 1.0f) ||
-      !Near(chosen.ArtAlpha(3.0 + GameTransition::ART_OUT / 2), 0.5f) ||
-      chosen.TimeToHide(3.0 + GameTransition::ART_OUT - 0.01) ||
-      !chosen.TimeToHide(3.0 + GameTransition::ART_OUT))
+  if (!Near(chosen.Progress(4.9), 0.95f) || !Near(chosen.Progress(0.0), 0.0f))
+    return 23;
+  chosen.GameShown(5.0);
+  if (!Near(chosen.ArtAlpha(5.0), 1.0f) ||
+      !Near(chosen.ArtAlpha(5.0 + GameTransition::ART_OUT / 2), 0.5f) ||
+      !Near(chosen.Progress(5.0), 1.0f) ||
+      chosen.TimeToHide(5.0 + GameTransition::ART_OUT - 0.01) ||
+      !chosen.TimeToHide(5.0 + GameTransition::ART_OUT))
     return 7;
   // Seen again later changes nothing.
-  chosen.GameShown(4.0);
-  if (!chosen.TimeToHide(3.0 + GameTransition::ART_OUT))
+  chosen.GameShown(6.0);
+  if (!chosen.TimeToHide(5.0 + GameTransition::ART_OUT))
     return 8;
 
   // No sign of the game: the launcher steps aside after WAIT_LIMIT.
@@ -121,6 +133,51 @@ int main()
   chosen.Start(100.0, false);
   if (chosen.IsGameShown() || !Near(chosen.Black(100.0), 0.0f) || !chosen.Active(100.0))
     return 14;
+
+  // From the PLAY page over the title scene: the launch animation, then
+  // black (under a flash), then the loading screen.
+  GameTransition launched;
+  launched.Start(0.0, false, true);
+  if (!launched.Launch(0.0) || !Near(launched.Launch(0.0)->pages, 1.0f) ||
+      !Near(launched.Black(0.0), 0.0f) || !Near(launched.Flash(0.0), 0.0f))
+    return 15;
+  {
+    const moderngekko::frontend::ui::launch_motion::Frame early = *launched.Launch(0.3);
+    const moderngekko::frontend::ui::launch_motion::Frame later = *launched.Launch(0.7);
+    if (early.pages > 0.01f || !(early.open > 0.0f && early.open < later.open) ||
+        !(early.logo < later.logo) || later.zoom > 1.001f || early.grid_seconds <= 0.0f ||
+        !(early.grid_seconds < later.grid_seconds) || !Near(launched.Black(0.7), 0.0f))
+      return 16;
+    const moderngekko::frontend::ui::launch_motion::Frame rush = *launched.Launch(1.3);
+    if (!(rush.zoom > 2.0f) || !(rush.blur > 0.8f) || !Near(rush.open, 1.0f) ||
+        !Near(rush.logo, 1.0f))
+      return 17;
+  }
+  // The flash at its height, the black under it; then only the black.
+  if (!Near(launched.Flash(1.42), 1.0f) || !Near(launched.Black(1.5), 1.0f) ||
+      !Near(launched.Flash(moderngekko::frontend::ui::launch_motion::LENGTH), 0.0f) || launched.Launch(moderngekko::frontend::ui::launch_motion::LENGTH) ||
+      launched.CoversLauncher(1.3) || !launched.CoversLauncher(1.5))
+    return 18;
+  // The loading screen only after it, for its least time, the game's window
+  // only after that.
+  launched.GameShown(1.0);
+  const double launched_ready = moderngekko::frontend::ui::launch_motion::LENGTH +
+                                GameTransition::ART_DELAY + GameTransition::MIN_ART;
+  if (launched.ArtAlpha(1.6) > 0.0f || launched.TimeToHide(1.6) ||
+      launched.TimeToHide(launched_ready) ||
+      !launched.TimeToHide(launched_ready + GameTransition::ART_OUT))
+    return 19;
+  // Back from halfway (the game didn't start): no more animation or flash.
+  GameTransition cut;
+  cut.Start(0.0, false, true);
+  cut.Back(1.4);
+  if (cut.Launch(1.5) || !Near(cut.Flash(1.5), 0.0f) || cut.Black(1.4 + GameTransition::RETURN_LENGTH) > 0.0f)
+    return 20;
+  // From black (the game selection screen), no animation.
+  GameTransition plain;
+  plain.Start(0.0, true, true);
+  if (plain.Launch(0.1) || !Near(plain.Black(0.0), 1.0f))
+    return 21;
 
   std::puts("launcher transition: ok");
   return 0;

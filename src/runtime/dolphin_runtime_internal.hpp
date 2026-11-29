@@ -17,9 +17,13 @@ namespace moderngekko::detail {
 void SetExternalUICommon(bool external);
 // Writes the picture shape into Dolphin's settings (custom_width and
 // custom_height for AspectRatio::Custom). Netplay calls it before the lobby
-// so the host shares its 16:9 / 4:3 choice with every player.
+// so the host shares its 16:9 / 4:3 choice with every player. bordered: a
+// 4:3 game keeps its own shape, with bars beside it for a border (game
+// borders, graphics.border_id), instead of filling the window.
 void ApplyAspectRatio(AspectRatio aspect_ratio, int custom_width = 16,
-                      int custom_height = 9);
+                      int custom_height = 9, bool bordered = false);
+// The Dolphin picture mode of a shape: AspectMode's.
+int AspectModeOf(AspectRatio aspect_ratio, bool bordered);
 // The CPU core this process runs, from MODERNGEKKO_STATICRECOMP (the runner
 // sets it from config.ini). Netplay gives the host's core to every player.
 PowerPC::CPUCore SelectedCPUCore();

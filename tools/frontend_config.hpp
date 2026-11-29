@@ -41,6 +41,13 @@ struct EffectOption {
   const char *description;
 };
 
+// Where the FPS counter shows over the game: hidden or a corner. value is
+// config.ini's, as ParseFpsCounterCorner (runtime.hpp) reads it.
+struct FpsCounterOption {
+  const char *text;
+  const char *value;
+};
+
 // A resolution screenshots are taken at (F9, or the in-game menu's Take
 // screenshot): the game is drawn at it for the few frames the picture needs.
 // value is config.ini's; dolphin_scale 0 takes them at the game's own.
@@ -69,7 +76,10 @@ struct ConfigResult {
   std::string cpu_core = "jit64";
   std::string controller;
   std::vector<std::string> controllers;
-  bool show_fps_in_title = true;
+  // The FPS counter over the game: one of SupportedFpsCounters()' values,
+  // "hidden" or a corner ("top-left"...). An earlier version's
+  // show_fps_in_title is left out: the title no longer shows them.
+  std::string fps_counter = "hidden";
   bool fullscreen = false;
   // "16:9", "4:3" or "custom" (see SupportedAspectRatios; an earlier
   // version's "stretch" or "ultrawide" is read as "16:9").
@@ -77,10 +87,12 @@ struct ConfigResult {
   // The shape "custom" gives the picture, "<width>:<height>" (see
   // ParseCustomAspect).
   std::string custom_aspect = "21:9";
-  // The pictures beside a 4:3 game on a wide screen: "none", "random" (one is
-  // picked each time the game opens) or the id of a border in
-  // Resources/borders/borders.txt (tools/game_borders.hpp).
-  std::string game_border = "random";
+  // The pictures beside a 4:3 game on a wide screen: "none" (the game fills
+  // the window), "random" (one is picked each time the game opens) or the id
+  // of a border in Resources/borders/borders.txt (tools/game_borders.hpp).
+  // config.ini's border_4_3; the border of versions before 0.3.0 isn't read,
+  // since they wrote random there for everyone.
+  std::string game_border = "none";
   // The picture effect: one of SupportedEffects()' values.
   std::string effect = "none";
   // The game's volume, 0 (silent) to 100.
@@ -133,6 +145,8 @@ std::optional<CustomAspect> ParseCustomAspect(std::string_view value);
 const std::vector<CustomAspect> &CustomAspectPresets();
 // The first entry, none, is the default.
 const std::vector<EffectOption> &SupportedEffects();
+// Hidden first, then the four corners.
+const std::vector<FpsCounterOption> &SupportedFpsCounters();
 // The effect of config.ini's value; nullptr for one this build doesn't have.
 const EffectOption *FindEffect(std::string_view value);
 // An effect value config.ini may have from an earlier version, as this one
@@ -161,7 +175,7 @@ ConfigResult LoadConfig(const std::filesystem::path &user_directory,
 bool SaveConfig(const std::filesystem::path &user_directory,
                 const ConfigResult &config, std::string *error);
 bool SaveConfig(const std::filesystem::path &user_directory,
-                std::string_view resolution, bool show_fps_in_title,
+                std::string_view resolution, std::string_view fps_counter,
                 std::string_view controller, std::string *error);
 std::string
 ReadConfiguredController(const std::filesystem::path &user_directory);

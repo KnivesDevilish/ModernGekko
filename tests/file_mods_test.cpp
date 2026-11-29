@@ -68,6 +68,27 @@ int main()
       !voices->has_files)
     return 8;
 
+  // The texts in other languages, the changes, the license and a preview
+  // (a PNG before a JPEG); a mod without one has none.
+  Write(user / "pack" / "mod.ini",
+        "name=Pack\ngame=RS9E8P\ndescription=Fast.\ndescription_es=R\xC3\xA1pido.\n"
+        "description_ja=\xE9\x80\x9F\xE3\x81\x84\nchanges=First.\nchanges_es=Primera.\n"
+        "changes_ja=\xE6\x9C\x80\xE5\x88\x9D\nlicense=GPL-3.0-or-later\n");
+  Write(user / "pack" / "patches.ini", "_Main.rel@0x1000:u8 = 1\n");
+  Write(user / "pack" / "preview.jpg", "jpeg");
+  Write(user / "pack" / "preview.png", "png");
+  const auto pack = ReadFileMod(user / "pack");
+  if (!pack || pack->description_es != "R\xC3\xA1pido." ||
+      pack->description_ja != "\xE9\x80\x9F\xE3\x81\x84" || pack->changes != "First." ||
+      pack->changes_es != "Primera." || pack->changes_ja != "\xE6\x9C\x80\xE5\x88\x9D" ||
+      pack->license != "GPL-3.0-or-later" || pack->preview.filename() != "preview.png" ||
+      !voices->preview.empty())
+    return 15;
+  fs::remove(user / "pack" / "preview.png");
+  if (ReadFileMod(user / "pack")->preview.filename() != "preview.jpg")
+    return 16;
+  fs::remove_all(user / "pack");
+
   // Data patches only.
   Write(user / "turbo" / "mod.ini", "game=GXEE8P\n");
   Write(user / "turbo" / "patches.ini", "_Main.rel@0x1000:f32 = 300 km/h\n");

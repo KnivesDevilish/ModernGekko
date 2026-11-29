@@ -45,12 +45,12 @@ constexpr const char* SCENE =
     "layer room.png zoom 0.35 parallax 0.4\n"
     "grid 29 11.3 -1490.7 -251 4073.7 -251 2444.7 232 138.3 232 move 1.6 colour 40 170 175 115 "
     "width 0.025 fade 1 0\n"
-    "layer walls.png zoom 0.6 parallax 1 bob 1.5 11  # green\n"
+    "layer walls.png zoom 0.6 parallax 1 bob 1.5 11 launch split  # green\n"
     "grid 7 16 -557.2 -487.9 354.7 -147.7 588.3 1633.3 -1100.9 2618 move -1.8 colour 77 102 "
     "82 255 width 0.035 blend light\n"
     "layer characters.png zoom 1 parallax 1.4 bob 0.3 3.4\n"
     "layer front.png zoom 1.4 parallax 2\n"
-    "layer logo.png zoom 0.3 parallax 0.5 appear 0.6 1\n"
+    "layer logo.png zoom 0.3 parallax 0.5 appear 0.6 1 launch logo\n"
     "title logo-design.png\n"
     "sound press.wav\n"
     "move-seconds 4.2\n"
@@ -92,6 +92,11 @@ int main()
     Check(layout->layers[1].picture == "walls.png" && Near(layout->layers[1].bob, 1.5f) &&
               Near(layout->layers[1].bob_seconds, 11.0f),
           "a comment after a layer");
+    Check(layout->layers[1].launch == TitleLayer::Launch::Split &&
+              layout->layers[4].launch == TitleLayer::Launch::Logo &&
+              layout->layers[0].launch == TitleLayer::Launch::Stay,
+          "what each layer does on LAUNCH");
+    Check(!Parse("layer a.png launch fly\ntitle t.png\n"), "an unknown launch is left out");
     Check(Near(layout->layers[4].appear_from, 0.6f) && Near(layout->layers[4].appear_to, 1.0f),
           "logo appears");
     Check(layout->title == "logo-design.png" && layout->sound == "press.wav", "title and sound");
@@ -181,8 +186,9 @@ int main()
     intro.Press(40.0);
     Check(!intro.Waiting() && intro.Active(40.0), "a press starts the move");
     Check(Near(intro.Prompt(40.0), 0.0f), "the prompt goes at once");
-    Check(!intro.Music(40.0) && intro.Music(40.0 + TitleIntro::WHITE_OUT_AT),
-          "the music starts as the scene shows");
+    Check(!intro.Music(40.0) && !intro.Music(40.0 + TitleIntro::WHITE_OUT_AT) &&
+              intro.Music(40.0 + TitleIntro::MUSIC_AT),
+          "the music starts a moment after the press's sound");
     Check(Near(intro.Logo(40.0 + TitleIntro::LOGO_OUT), 0.0f), "the logo fades");
     Check(Near(intro.White(40.0 + TitleIntro::WHITE_OUT_AT), 1.0f), "the white stays a moment");
     Check(Near(intro.White(40.0 + TitleIntro::WHITE_OUT_AT + TitleIntro::WHITE_OUT), 0.0f),
@@ -193,10 +199,15 @@ int main()
               intro.Move(43.0) < 1.0f,
           "then the camera goes");
     Check(Near(intro.Move(40.0 + end), 1.0f), "to the whole picture");
-    Check(!intro.Active(40.0 + end), "then the title screen is over");
-    Check(Near(intro.Pages(40.0 + end), 0.0f) &&
-              Near(intro.Pages(40.0 + end + TitleIntro::PAGES_IN), 1.0f),
-          "and the pages come in");
+    const double pages_at = 40.0 + intro.PagesAt();
+    Check(intro.Active(pages_at - 0.01) && !intro.Active(pages_at),
+          "the title screen is over half a second before");
+    Check(intro.Move(pages_at) > 0.9f && intro.Move(pages_at) < 1.0f,
+          "the move's last bit going on under the pages");
+    Check(Near(intro.Pages(pages_at), 0.0f) && intro.Pages(pages_at + 0.4) > 0.3f &&
+              intro.Pages(pages_at + 0.4) < 0.7f &&
+              Near(intro.Pages(pages_at + TitleIntro::PAGES_IN), 1.0f),
+          "and the pages come in, slowly");
 
     // A second press during the move ends it.
     TitleIntro hurried;
@@ -206,7 +217,11 @@ int main()
           "its own move without the layout's");
     hurried.Press(3.0);
     hurried.Press(3.5);
-    Check(!hurried.Active(3.5) && Near(hurried.Move(3.5), 1.0f), "a second press ends the move");
+    Check(!hurried.Active(3.5) && hurried.Move(3.5) > 0.9f &&
+              Near(hurried.Move(3.5 + TitleIntro::PAGES_EARLY), 1.0f),
+          "a second press takes the move to its last bit");
+    Check(Near(hurried.Pages(3.5), 0.0f) && Near(hurried.Pages(3.5 + TitleIntro::PAGES_IN), 1.0f),
+          "and the pages come in from there");
     Check(Near(hurried.Logo(3.5), 0.0f) && Near(hurried.White(3.5), 0.0f) && hurried.Music(3.5),
           "with no logo or white left, and the music");
   }

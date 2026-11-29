@@ -64,9 +64,11 @@ inline void ApplyLauncherTheme(ImGuiStyle& style)
   ImVec4* colors = style.Colors;
   colors[ImGuiCol_Text] = ImVec4(0.94f, 0.94f, 0.94f, 1.0f);
   colors[ImGuiCol_TextDisabled] = ImVec4(0.70f, 0.80f, 0.72f, 1.0f);
-  colors[ImGuiCol_WindowBg] = ImVec4(0.016f, 0.035f, 0.020f, 1.0f);
-  colors[ImGuiCol_ChildBg] = ImVec4(0.02f, 0.06f, 0.03f, 0.38f);
-  colors[ImGuiCol_PopupBg] = ImVec4(0.03f, 0.07f, 0.04f, 0.97f);
+  // Nearly black, like the glass (launcher_arcade.hpp): the greens stand
+  // out on it.
+  colors[ImGuiCol_WindowBg] = ImVec4(0.012f, 0.015f, 0.013f, 1.0f);
+  colors[ImGuiCol_ChildBg] = ImVec4(0.02f, 0.024f, 0.022f, 0.38f);
+  colors[ImGuiCol_PopupBg] = ImVec4(0.025f, 0.03f, 0.028f, 0.97f);
   colors[ImGuiCol_Border] = ImVec4(1.0f, 1.0f, 1.0f, 0.10f);
   colors[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
   colors[ImGuiCol_FrameBg] = ImVec4(1.0f, 1.0f, 1.0f, 0.08f);
@@ -98,7 +100,7 @@ inline void ApplyLauncherTheme(ImGuiStyle& style)
   colors[ImGuiCol_TextLink] = accent;
   colors[ImGuiCol_NavCursor] = accent;
   colors[ImGuiCol_ResizeGrip] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-  colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.04f, 0.01f, 0.55f);
+  colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.55f);
   // StyleColorsDark() defaults that would still show up blue: the title bar of
   // popup windows (Netplay), selected text in input fields, the resize grip.
   colors[ImGuiCol_TitleBg] = colors[ImGuiCol_ChildBg];
@@ -175,29 +177,55 @@ inline void DrawStatusPill(const char* text, ImVec4 color, float scale, bool in_
 }
 
 // Optional images the build copies into Resources/ next to the launcher: the
-// Play page banner (MODERNGEKKO_LAUNCHER_BANNER) and the controller artwork
-// of the Controls page (MODERNGEKKO_LAUNCHER_CONTROLLER_ART). A missing or
-// unreadable file just means no image, and the page shows its text alone.
+// Play page banner (MODERNGEKKO_LAUNCHER_BANNER) and the drawings of the
+// Controls page (MODERNGEKKO_LAUNCHER_CONTROLS_ART). A missing or unreadable
+// file just means no image, and the page shows its text alone.
 struct LauncherImage
 {
   SDL_Texture* texture = nullptr;
   float aspect = 0.0f;  // height / width
   // Backgrounds only: the floor that slides (moving_background.hpp).
   ScrollingFloor floor;
+  // The part of the picture that isn't transparent, in texture coordinates
+  // (the whole picture unless LoadLauncherImage was asked to find it).
+  ImVec2 content_min{0.0f, 0.0f};
+  ImVec2 content_max{1.0f, 1.0f};
+  // When LoadLauncherImage was asked for them: the picture cut in
+  // IMAGE_TILES_X x IMAGE_TILES_Y tiles, row after row, each 0 (nothing
+  // shows), 1 (some of it) or 2 (all of it, opaque), so a big picture that is
+  // mostly transparent can be drawn by its tiles that show.
+  std::vector<std::uint8_t> tiles;
 };
+inline constexpr int IMAGE_TILES_X = 32;
+inline constexpr int IMAGE_TILES_Y = 18;
 // Gives the window the program's icon, Resources/app-icon.png beside it
 // (MODERNGEKKO_APP_ICON); without it the system's default icon stays.
-// The renderer for the launcher's and the lobby's windows. On Windows,
-// Direct3D 11 first: with SDL's Vulkan renderer, on some NVIDIA cards, a
-// picture (the controller in Controls) could show the font's letters for a
-// moment while the mouse moved fast over the menu (SR-Source issue #6).
-// Elsewhere Vulkan first, as before. Then whatever SDL has.
+// The renderer for the launcher's and the lobby's windows: Direct3D 11 on
+// Windows, OpenGL elsewhere (Metal on macOS, SDL's own first choice), and
+// SDL's Vulkan renderer only when nothing else starts. That one (SDL 3.4.4,
+// in Dolphin's tree) fills its vertex buffers from the first one again every
+// frame, while the frame before can still be waiting on the GPU to be drawn
+// from them: when the picture changes from one frame to the next (the mouse
+// running over the menu, a page or a tooltip opening, new letters), that
+// frame comes out with the next one's shapes, for an instant: letters in the
+// wrong places or missing, the font's sheet where a picture goes (the
+// controller in Controls). SR-Source issue #6, and the flicker seen on
+// Linux. SDL_RENDER_DRIVER, when set, still chooses (to compare renderers:
+// SDL_RENDER_DRIVER=vulkan).
 inline SDL_Renderer* CreateLauncherRenderer(SDL_Window* window)
 {
-#ifdef _WIN32
-  static constexpr const char* PREFERRED[] = {"direct3d11", "vulkan"};
+  const char* chosen = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+  if (chosen && *chosen)
+  {
+    if (SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr))
+      return renderer;
+  }
+#if defined(_WIN32)
+  static constexpr const char* PREFERRED[] = {"direct3d11", "opengl"};
+#elif defined(__APPLE__)
+  static constexpr const char* PREFERRED[] = {"metal", "opengl"};
 #else
-  static constexpr const char* PREFERRED[] = {"vulkan"};
+  static constexpr const char* PREFERRED[] = {"opengl", "opengles2"};
 #endif
   for (const char* name : PREFERRED)
   {
@@ -254,7 +282,8 @@ inline void ShrinkForDrawing(SDL_Surface*& surface, float largest_width)
 // known); a much bigger picture is shrunk first (ShrinkForDrawing).
 inline LauncherImage LoadLauncherImage(SDL_Renderer* renderer, const fs::path& release_directory,
                                        std::string_view file_name, std::string_view log_label,
-                                       bool find_floor = false, float largest_width = 0.0f)
+                                       bool find_floor = false, float largest_width = 0.0f,
+                                       bool find_content = false, bool find_tiles = false)
 {
   LauncherImage image;
   const fs::path path = release_directory / "Resources" / text::TextPath(file_name);
@@ -276,6 +305,86 @@ inline LauncherImage LoadLauncherImage(SDL_Renderer* renderer, const fs::path& r
     {
       image.aspect = static_cast<float>(surface->h) / static_cast<float>(surface->w);
       std::cout << log_label << ": " << text::PathText(path) << '\n';
+    }
+  }
+  if (image.texture && find_content)
+  {
+    // Where the picture isn't transparent: a logo with wide empty margins
+    // is placed by what shows of it.
+    if (SDL_Surface* pixels = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32))
+    {
+      if (SDL_LockSurface(pixels))
+      {
+        int left = pixels->w;
+        int top = pixels->h;
+        int right = -1;
+        int bottom = -1;
+        for (int y = 0; y < pixels->h; ++y)
+        {
+          const std::uint8_t* row = static_cast<const std::uint8_t*>(pixels->pixels) +
+                                    static_cast<std::ptrdiff_t>(y) * pixels->pitch;
+          for (int x = 0; x < pixels->w; ++x)
+          {
+            if (row[x * 4 + 3] > 8)
+            {
+              left = std::min(left, x);
+              right = std::max(right, x);
+              top = std::min(top, y);
+              bottom = std::max(bottom, y);
+            }
+          }
+        }
+        if (right >= left && bottom >= top)
+        {
+          image.content_min = ImVec2(static_cast<float>(left) / static_cast<float>(pixels->w),
+                                     static_cast<float>(top) / static_cast<float>(pixels->h));
+          image.content_max = ImVec2(static_cast<float>(right + 1) / static_cast<float>(pixels->w),
+                                     static_cast<float>(bottom + 1) / static_cast<float>(pixels->h));
+        }
+        SDL_UnlockSurface(pixels);
+      }
+      SDL_DestroySurface(pixels);
+    }
+  }
+  if (image.texture && find_tiles)
+  {
+    if (SDL_Surface* pixels = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32))
+    {
+      if (SDL_LockSurface(pixels))
+      {
+        image.tiles.assign(static_cast<std::size_t>(IMAGE_TILES_X * IMAGE_TILES_Y), 0);
+        const int w = pixels->w;
+        const int h = pixels->h;
+        for (int ty = 0; ty < IMAGE_TILES_Y; ++ty)
+        {
+          for (int tx = 0; tx < IMAGE_TILES_X; ++tx)
+          {
+            // A tile and two pixels round it: what drawing it smaller blurs
+            // in from its neighbours counts too.
+            const int x0 = std::max(0, w * tx / IMAGE_TILES_X - 2);
+            const int x1 = std::min(w, w * (tx + 1) / IMAGE_TILES_X + 2);
+            const int y0 = std::max(0, h * ty / IMAGE_TILES_Y - 2);
+            const int y1 = std::min(h, h * (ty + 1) / IMAGE_TILES_Y + 2);
+            bool any = false;
+            bool all = true;
+            for (int y = y0; y < y1; ++y)
+            {
+              const std::uint8_t* row = static_cast<const std::uint8_t*>(pixels->pixels) +
+                                        static_cast<std::ptrdiff_t>(y) * pixels->pitch;
+              for (int x = x0; x < x1; ++x)
+              {
+                const std::uint8_t alpha = row[x * 4 + 3];
+                any = any || alpha > 0;
+                all = all && alpha == 255;
+              }
+            }
+            image.tiles[static_cast<std::size_t>(ty * IMAGE_TILES_X + tx)] =
+                all ? 2 : any ? 1 : 0;
+          }
+        }
+        SDL_UnlockSurface(pixels);
+      }
+      SDL_DestroySurface(pixels);
     }
   }
   if (image.texture && find_floor)
@@ -481,8 +590,30 @@ inline void BeginSection(const char* id, const char* heading)
   arcade::Rows() = arcade::RowState{true, 0};
 }
 
+// Every vertex of the frame's draw lists but `keep`'s `alpha` as strong (its
+// alpha, not its colour: the textures are straight alpha): the interface
+// fades in or out as a whole, whatever colours it was drawn with.
+inline void FadeDrawData(ImDrawData* data, float alpha, const ImDrawList* keep)
+{
+  if (!data)
+    return;
+  const float clamped = std::clamp(alpha, 0.0f, 1.0f);
+  for (ImDrawList* list : data->CmdLists)
+  {
+    if (list == keep)
+      continue;
+    for (ImDrawVert& vertex : list->VtxBuffer)
+    {
+      const ImU32 a = (vertex.col >> IM_COL32_A_SHIFT) & 0xFF;
+      const ImU32 faded = static_cast<ImU32>(static_cast<float>(a) * clamped + 0.5f);
+      vertex.col = (vertex.col & ~IM_COL32_A_MASK) | (faded << IM_COL32_A_SHIFT);
+    }
+  }
+}
+
 inline void EndSection()
 {
+  arcade::EndRow();
   arcade::Rows() = arcade::RowState{};
   ImGui::PopStyleVar();
   ImGui::EndChild();

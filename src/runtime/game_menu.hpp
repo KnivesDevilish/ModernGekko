@@ -16,11 +16,14 @@
 #include "screenshot.hpp"
 
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <memory>
 
 namespace moderngekko::detail
 {
+struct GameMenuFonts;
+
 // How the player left the game from the menu.
 enum class GameMenuChoice
 {
@@ -60,6 +63,9 @@ public:
   // that frame's on-screen UI.
   void AddToFrame();
 
+  // Whether the menu is open (the FPS counter hides under it).
+  bool IsOpen() const;
+
   GameMenuChoice Choice() const;
 
 private:
@@ -67,6 +73,12 @@ private:
   explicit GameMenu(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> m_impl;
 };
+
+// The fonts the menu and the FPS counter draw with: the launcher's interface
+// font with its Japanese characters, and the game selection screen's (Teko)
+// for big words and numbers, added to Dolphin's on-screen UI the first time
+// either is drawn. On the video thread.
+const GameMenuFonts& OverlayFonts(const std::filesystem::path& release_directory);
 
 // While the menu is open, and until its buttons are let go after it closes,
 // the game reads no controller input: what Host_UIBlocksControllerState says.

@@ -5,6 +5,8 @@
 #include "game_borders.hpp"
 #include "launcher_games.hpp"
 #include "launcher_handoff.hpp"
+#include "launcher_music.hpp"
+#include "launcher_sound.hpp"
 #include "launcher_text.hpp"
 #include "moderngekko/game.hpp"
 #include "moderngekko/runtime.hpp"
@@ -21,6 +23,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <charconv>
@@ -31,8 +34,11 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
@@ -128,14 +134,15 @@ std::string SystemLanguageCode() {
 // What config.ini keeps for each of the in-game menu's Quick settings: the
 // field and, choice by choice, the value written to it.
 struct KeptSetting {
-  enum class Field { Effect, Resolution, GameVolume, Border };
+  enum class Field { Effect, Resolution, GameVolume, Border, FpsCounter };
   Field field;
   std::vector<std::string> values;
 };
 
 // The in-game menu's Quick settings, as config.ini has them now: the picture
-// effect, the internal resolution, the game's volume and, for a 4:3 game,
-// the border. A change is written back to config.ini, so the launcher shows
+// effect, the internal resolution, the game's volume, for a 4:3 game the
+// border, and the FPS counter (in a corner, chosen while the game's HUD is in
+// sight). A change is written back to config.ini, so the launcher shows
 // it and the next game starts with it.
 void AddQuickSettings(moderngekko::RuntimeConfig *config,
                       const moderngekko::frontend::ConfigResult &frontend_config,
@@ -188,20 +195,32 @@ void AddQuickSettings(moderngekko::RuntimeConfig *config,
   kept.push_back(std::move(volume_kept));
 
   // The border only matters when the game is 4:3. Random shows the border
-  // picked when the game opened.
+  // picked when the game opened, or, when the game opened with none or with
+  // a chosen one, one picked now.
   if (frontend_config.aspect_ratio == "4:3" && !border_list.borders.empty()) {
     const char *language =
         moderngekko::frontend::LanguageCode(moderngekko::frontend::ActiveLanguage());
     QuickSetting border{QuickSetting::Kind::Border, {}, 0};
     KeptSetting border_kept{KeptSetting::Field::Border, {}};
-    border.choices.push_back(
-        {MODERNGEKKO_UI_TEXT("None"), MODERNGEKKO_UI_TEXT("Black bars beside the game."), {}});
+    border.choices.push_back({MODERNGEKKO_UI_TEXT("None"),
+                              MODERNGEKKO_UI_TEXT("The 4:3 picture fills the window, as it is."),
+                              {}});
     border_kept.values.emplace_back("none");
     if (frontend_config.game_border == "random")
       border.selected = border.choices.size();
+    std::string random_border = config->graphics.border_id;
+    if (frontend_config.game_border != "random") {
+      const std::uint64_t random_number =
+          (static_cast<std::uint64_t>(std::random_device{}()) << 32) ^
+          static_cast<std::uint64_t>(
+              std::chrono::steady_clock::now().time_since_epoch().count());
+      if (const auto *picked =
+              moderngekko::frontend::ChooseGameBorder(border_list, "random", random_number))
+        random_border = picked->id;
+    }
     border.choices.push_back({MODERNGEKKO_UI_TEXT("Random"),
                               MODERNGEKKO_UI_TEXT("One picked at random each time the game opens."),
-                              config->graphics.border_id});
+                              random_border});
     border_kept.values.emplace_back("random");
     for (const auto &item : border_list.borders) {
       if (frontend_config.game_border == item.id)
@@ -212,6 +231,17 @@ void AddQuickSettings(moderngekko::RuntimeConfig *config,
     config->menu.quick_settings.push_back(std::move(border));
     kept.push_back(std::move(border_kept));
   }
+
+  QuickSetting counter{QuickSetting::Kind::FpsCounter, {}, 0};
+  KeptSetting counter_kept{KeptSetting::Field::FpsCounter, {}};
+  for (const auto &option : moderngekko::frontend::SupportedFpsCounters()) {
+    if (frontend_config.fps_counter == option.value)
+      counter.selected = counter.choices.size();
+    counter.choices.push_back({option.text, {}, option.value});
+    counter_kept.values.emplace_back(option.value);
+  }
+  config->menu.quick_settings.push_back(std::move(counter));
+  kept.push_back(std::move(counter_kept));
 
   config->menu.keep_quick_setting = [user_directory = config->user_directory,
                                      kept = std::move(kept)](std::size_t row,
@@ -238,10 +268,69 @@ void AddQuickSettings(moderngekko::RuntimeConfig *config,
     case KeptSetting::Field::Border:
       saved.game_border = value;
       break;
+    case KeptSetting::Field::FpsCounter:
+      saved.fps_counter = value;
+      break;
     }
     std::string error;
     if (!moderngekko::frontend::SaveConfig(user_directory, saved, &error))
       std::cerr << "quick setting not kept: " << error << '\n';
+  };
+}
+
+// The in-game menu's sounds (GameMenuSound): the launcher's own, from the
+// build's Resources: title/page.wav as it opens, game-select/move.wav from row
+// to row, title/press.wav into a page or on a choice, title/close.wav back and
+// closing, and game-select/choose-left.wav and choose-right.wav as a quick
+// setting changes. At the volume of the launcher's sounds (music_volume, which
+// they follow there too). The sound output opens with the first sound, so a
+// game whose menu stays shut opens none. Nothing without any of the files, or
+// at volume 0.
+std::function<void(moderngekko::GameMenuSound)>
+MenuSounds(const std::filesystem::path &executable_directory, int volume, std::string name) {
+  using moderngekko::frontend::LoadSoundEffect;
+  using moderngekko::frontend::MusicPlayer;
+  using moderngekko::frontend::SoundEffect;
+  struct Sounds {
+    std::mutex mutex;
+    std::string name;
+    int volume = 0;
+    bool opened = false;
+    std::unique_ptr<MusicPlayer> player;
+    // In GameMenuSound's order.
+    std::array<std::shared_ptr<const SoundEffect>, 6> effects;
+  };
+  if (volume <= 0)
+    return {};
+  const std::filesystem::path resources = executable_directory / "Resources";
+  auto sounds = std::make_shared<Sounds>();
+  sounds->name = std::move(name);
+  sounds->volume = volume;
+  sounds->effects = {LoadSoundEffect(resources / "title" / "page.wav"),
+                     LoadSoundEffect(resources / "game-select" / "move.wav"),
+                     LoadSoundEffect(resources / "title" / "press.wav"),
+                     LoadSoundEffect(resources / "title" / "close.wav"),
+                     LoadSoundEffect(resources / "game-select" / "choose-left.wav"),
+                     LoadSoundEffect(resources / "game-select" / "choose-right.wav")};
+  if (std::none_of(sounds->effects.begin(), sounds->effects.end(),
+                   [](const auto &effect) { return effect != nullptr; }))
+    return {};
+  return [sounds](moderngekko::GameMenuSound sound) {
+    const std::size_t index = static_cast<std::size_t>(sound);
+    if (index >= sounds->effects.size() || !sounds->effects[index])
+      return;
+    std::lock_guard lock(sounds->mutex);
+    if (!sounds->opened) {
+      sounds->opened = true;
+      auto player = std::make_unique<MusicPlayer>(sounds->name);
+      // No music: only the sounds, over silence.
+      if (player->Play({}, sounds->volume))
+        sounds->player = std::move(player);
+      else
+        std::cerr << "game menu: no sound output for its sounds\n";
+    }
+    if (sounds->player)
+      sounds->player->PlayEffect(*sounds->effects[index]);
   };
 }
 
@@ -504,7 +593,7 @@ int RunMain(int argc, char **argv) {
     config.window_width = window.width;
     config.window_height = window.height;
   }
-  config.show_fps_in_title = frontend_config.show_fps_in_title;
+  config.fps_counter = moderngekko::ParseFpsCounterCorner(frontend_config.fps_counter);
   // The launcher waits with its loading screen until the game can be seen.
   if (!moderngekko::frontend::LauncherReadyFile().empty())
   {
@@ -537,9 +626,10 @@ int RunMain(int argc, char **argv) {
     config.graphics.custom_aspect_height = custom->height;
   }
 
-  // The pictures beside a game that doesn't fill the window: the one
-  // config.ini names, none, or for "random" one picked now, so each time the
-  // game opens it may be another. Resources/borders is the build's
+  // The pictures beside a 4:3 game: the one config.ini names, none, or for
+  // "random" one picked now, so each time the game opens it may be another.
+  // With one, the 4:3 game keeps its shape, with the border beside it; other
+  // shapes never have one. Resources/borders is the build's
   // (MODERNGEKKO_GAME_BORDERS); the runtime reports problems with it. The
   // folder is given even without a border, for the in-game menu to show one.
   const std::filesystem::path borders = executable_directory / "Resources" / "borders";
@@ -547,7 +637,7 @@ int RunMain(int argc, char **argv) {
       moderngekko::frontend::LoadGameBorders(borders);
   if (!border_list.borders.empty())
     config.graphics.border_folder = borders;
-  {
+  if (frontend_config.aspect_ratio == "4:3") {
     const std::uint64_t random_number =
         (static_cast<std::uint64_t>(std::random_device{}()) << 32) ^
         static_cast<std::uint64_t>(
@@ -594,6 +684,10 @@ int RunMain(int argc, char **argv) {
     config.menu.controls_title = std::move(legend.title);
     for (auto &row : legend.rows)
       config.menu.controls.push_back({row.label, std::move(row.keys)});
+    config.menu.play_sound =
+        MenuSounds(executable_directory, frontend_config.music_volume,
+                   config.window_title && !config.window_title->empty() ? *config.window_title
+                                                                         : std::string("Game menu"));
   }
 
 #if defined(__linux__)

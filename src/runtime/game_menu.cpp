@@ -33,7 +33,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -50,12 +52,14 @@ namespace
 {
 using Clock = std::chrono::steady_clock;
 
-// How long the menu takes to fade in.
-constexpr std::chrono::milliseconds FADE_TIME{140};
 // How often the controller is read: closed, only the menu button matters.
 constexpr std::chrono::milliseconds POLL_OPEN{8};
 constexpr std::chrono::milliseconds POLL_CLOSED{16};
-// A paused game under the open menu is drawn again when the menu changes, and
+// A paused game under the open menu is drawn again this often, for what moves
+// on the menu (the panel coming in, the band, the grid, the streaks); while
+// it pauses the game, the computer has the frames to spare.
+constexpr std::chrono::milliseconds ANIMATION_INTERVAL{16};
+// A screenshot's notice over a paused game is drawn again when it changes, and
 // this often anyway, so it follows a resized window.
 constexpr std::chrono::milliseconds REDRAW_INTERVAL{100};
 // How long the line saying a screenshot was saved stays, and how long it
@@ -64,6 +68,46 @@ constexpr std::chrono::milliseconds NOTICE_TIME{4000};
 constexpr std::chrono::milliseconds NOTICE_FADE{400};
 
 std::atomic<bool> s_blocks_input{false};
+
+// The sound a press makes, from the menu as it was and as it is: opening,
+// closing and leaving have theirs; a quick setting sounds to the left or the
+// right as its choice goes back or forward; a page coming in sounds as
+// accepting, going back to the main page as going back; another row as a
+// move. Nothing when nothing changed.
+std::optional<GameMenuSound> SoundOf(MenuEvent event, const MenuState& before,
+                                     const MenuState& after)
+{
+  switch (event)
+  {
+  case MenuEvent::Opened:
+    return GameMenuSound::Open;
+  case MenuEvent::Closed:
+    return GameMenuSound::Back;
+  case MenuEvent::Leave:
+  case MenuEvent::Quit:
+  case MenuEvent::Screenshot:
+    return GameMenuSound::Accept;
+  case MenuEvent::SettingChanged:
+  {
+    // Back by one is left; anything else is forward, A going round from the
+    // last choice to the first included.
+    const std::size_t row = after.ChangedRow();
+    if (row < after.SettingCount() && row < before.SettingCount() &&
+        after.Chosen(row) + 1 == before.Chosen(row))
+      return GameMenuSound::Left;
+    return GameMenuSound::Right;
+  }
+  case MenuEvent::None:
+    break;
+  }
+  if (!after.IsOpen() || !before.IsOpen())
+    return std::nullopt;
+  if (after.Page() != before.Page())
+    return after.Page() == MenuPage::Main ? GameMenuSound::Back : GameMenuSound::Accept;
+  if (after.Selected() != before.Selected())
+    return GameMenuSound::Move;
+  return std::nullopt;
+}
 
 // "GCPad1" is GameCube port 0... "GCPad4" port 3; -1 for anything else
 // (a Wii Remote's "Wiimote1").
@@ -273,8 +317,7 @@ struct GameMenu::Impl
   View view;
 
   // The video thread's.
-  GameMenuFonts fonts;
-  bool fonts_loaded = false;
+  GameMenuMotion motion;
   int last_frame = -1;
 
   std::jthread thread;
@@ -561,6 +604,7 @@ struct GameMenu::Impl
       }
 
       MenuEvent event = MenuEvent::None;
+      std::optional<GameMenuSound> sound;
       bool open = false;
       unsigned version = 0;
       Clock::time_point opened_at;
@@ -577,9 +621,11 @@ struct GameMenu::Impl
         }
         if (in_game && !leaving && !screenshot_busy)
         {
+          const MenuState before = view.state;
           event = view.state.Press(pressed);
           if (event == MenuEvent::Opened)
             view.opened_at = now;
+          sound = SoundOf(event, before, view.state);
         }
         if (new_notice)
         {
@@ -596,6 +642,8 @@ struct GameMenu::Impl
           changed_choice = view.state.Chosen(changed_row);
       }
 
+      if (sound && settings.play_sound)
+        settings.play_sound(*sound);
       switch (event)
       {
       case MenuEvent::Opened:
@@ -641,7 +689,7 @@ struct GameMenu::Impl
       notice_was_shown = notice_shown;
       if (core_state == Core::State::Paused && !leaving &&
           (version != drawn_version || notice_redraw || (open && hints_changed) ||
-           (open && (now - opened_at < FADE_TIME || now - last_redraw >= REDRAW_INTERVAL))))
+           (open && now - last_redraw >= ANIMATION_INTERVAL)))
       {
         drawn_version = version;
         last_redraw = now;
@@ -649,36 +697,6 @@ struct GameMenu::Impl
       }
       std::this_thread::sleep_for(open || notice_shown ? POLL_OPEN : POLL_CLOSED);
     }
-  }
-
-  // The interface font of the launcher, with its Japanese characters, added
-  // to Dolphin's on-screen UI the first time the menu is drawn. ImGui makes
-  // each size it is drawn at when it is needed.
-  void LoadFonts()
-  {
-    if (fonts_loaded)
-      return;
-    fonts_loaded = true;
-    constexpr float SIZE = 32.0f;
-    ImGuiIO& io = ImGui::GetIO();
-    for (const frontend::ui::InterfaceFontFiles& candidate :
-         frontend::ui::InterfaceFontCandidates(settings.release_directory))
-    {
-      fonts.regular =
-          io.Fonts->AddFontFromFileTTF(text::PathText(candidate.regular).c_str(), SIZE);
-      if (!fonts.regular)
-        continue;
-      frontend::ui::MergeJapaneseFont(false, SIZE);
-      if (!candidate.bold.empty())
-        fonts.bold = io.Fonts->AddFontFromFileTTF(text::PathText(candidate.bold).c_str(), SIZE);
-      if (fonts.bold)
-        frontend::ui::MergeJapaneseFont(true, SIZE);
-      std::fprintf(stderr, "game menu font: %s\n", text::PathText(candidate.regular).c_str());
-      return;
-    }
-    fonts.regular = io.Fonts->AddFontDefault();
-    frontend::ui::MergeJapaneseFont(false, SIZE);
-    std::fprintf(stderr, "game menu font: ImGui default\n");
   }
 
   void AddToFrame()
@@ -695,14 +713,14 @@ struct GameMenu::Impl
     const bool notice = shown.NoticeShown(now);
     if (!shown.state.IsOpen() && !notice)
       return;
-    LoadFonts();
+    const GameMenuFonts& fonts = OverlayFonts(settings.release_directory);
     ImDrawList* list = ImGui::GetForegroundDrawList();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     if (shown.state.IsOpen())
     {
-      const float opening = std::chrono::duration<float>(now - shown.opened_at) /
-                            std::chrono::duration<float>(FADE_TIME);
-      const float eased = 1.0f - std::pow(1.0f - std::clamp(opening, 0.0f, 1.0f), 3.0f);
+      const auto seconds = [](Clock::time_point when) {
+        return std::chrono::duration<double>(when.time_since_epoch()).count();
+      };
       GameMenuContent content;
       content.settings = settings.quick_settings;
       content.controls_title = settings.controls_title;
@@ -711,7 +729,8 @@ struct GameMenu::Impl
       content.netplay = netplay;
       content.hints = hints;
       content.hints.keys = shown.keys;
-      DrawGameMenu(list, display, fonts, shown.state, content, eased);
+      DrawGameMenu(list, display, fonts, shown.state, content, seconds(now),
+                   seconds(shown.opened_at), motion);
     }
     if (notice)
     {
@@ -724,6 +743,58 @@ struct GameMenu::Impl
     }
   }
 };
+
+const GameMenuFonts& OverlayFonts(const std::filesystem::path& release_directory)
+{
+  static GameMenuFonts fonts;
+  static bool loaded = false;
+  if (loaded)
+    return fonts;
+  loaded = true;
+  constexpr float SIZE = 32.0f;
+  ImGuiIO& io = ImGui::GetIO();
+  for (const frontend::ui::InterfaceFontFiles& candidate :
+       frontend::ui::InterfaceFontCandidates(release_directory))
+  {
+    fonts.regular = io.Fonts->AddFontFromFileTTF(text::PathText(candidate.regular).c_str(), SIZE);
+    if (!fonts.regular)
+      continue;
+    frontend::ui::MergeJapaneseFont(false, SIZE);
+    if (!candidate.bold.empty())
+      fonts.bold = io.Fonts->AddFontFromFileTTF(text::PathText(candidate.bold).c_str(), SIZE);
+    if (fonts.bold)
+      frontend::ui::MergeJapaneseFont(true, SIZE);
+    std::fprintf(stderr, "game menu font: %s\n", text::PathText(candidate.regular).c_str());
+    break;
+  }
+  if (!fonts.regular)
+  {
+    fonts.regular = io.Fonts->AddFontDefault();
+    frontend::ui::MergeJapaneseFont(false, SIZE);
+    std::fprintf(stderr, "game menu font: ImGui default\n");
+  }
+  // The display face: the game selection screen's font (Teko in SR-Source),
+  // the first .ttf or .otf of Resources/game-select, when the build has one.
+  std::error_code error;
+  const std::filesystem::path folder = release_directory / "Resources" / "game-select";
+  std::vector<std::filesystem::path> faces;
+  for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+  {
+    std::string extension = text::PathText(entry.path().extension());
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (entry.is_regular_file(error) && (extension == ".ttf" || extension == ".otf"))
+      faces.push_back(entry.path());
+  }
+  std::sort(faces.begin(), faces.end());
+  if (!faces.empty())
+  {
+    fonts.display = io.Fonts->AddFontFromFileTTF(text::PathText(faces.front()).c_str(), SIZE);
+    if (fonts.display)
+      std::fprintf(stderr, "game menu display font: %s\n", text::PathText(faces.front()).c_str());
+  }
+  return fonts;
+}
 
 GameMenu::GameMenu(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
 
@@ -771,6 +842,12 @@ GameMenu::~GameMenu()
     m_impl->shared->menu = nullptr;
   }
   s_blocks_input = false;
+}
+
+bool GameMenu::IsOpen() const
+{
+  std::lock_guard lock(m_impl->view_mutex);
+  return m_impl->view.state.IsOpen();
 }
 
 void GameMenu::AddToFrame()

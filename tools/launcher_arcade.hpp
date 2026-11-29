@@ -1,7 +1,7 @@
 #pragma once
 
 // The launcher's look over the title scene (launcher_title.hpp): frosted
-// glass with the scene blurred behind it, in the logo's greens; the carousel
+// glass with the scene blurred behind it, darkened nearly to black; the carousel
 // of pages at the bottom; the LAUNCH pill on the PLAY page; the pages' titles
 // and their sub-pages (LT and RT) instead of scrolling; switches and blocks in
 // place of check boxes and slider bars; and the old-TV switch-on of a page.
@@ -27,6 +27,8 @@ namespace moderngekko::frontend::ui::arcade
 inline constexpr ImVec4 CHART = LAUNCHER_ACCENT;
 inline constexpr ImVec4 GREEN(0.31f, 0.60f, 0.14f, 1.0f);
 inline constexpr ImVec4 DEEP(0.02f, 0.10f, 0.04f, 1.0f);
+// The glass and the dark pills: nearly black, so the greens stand out on it.
+inline constexpr ImVec4 INK(0.016f, 0.020f, 0.018f, 1.0f);
 inline constexpr ImVec4 WHITE(1.0f, 1.0f, 1.0f, 1.0f);
 inline constexpr ImVec4 DIM(0.74f, 0.84f, 0.76f, 1.0f);
 
@@ -34,6 +36,15 @@ inline ImU32 Colour(ImVec4 colour, float alpha = 1.0f)
 {
   colour.w *= alpha;
   return ImGui::ColorConvertFloat4ToU32(colour);
+}
+
+// Whether the item just submitted shows as pointed at: under the mouse, or
+// focused while the keyboard or a gamepad moves the focus. Dear ImGui's
+// IsItemHovered() is the focused item then; IsItemFocused() alone stays true
+// on an item the mouse has left, and would light two at once.
+inline bool ItemLit()
+{
+  return ImGui::IsItemHovered();
 }
 
 // What the glass shows through: the scene, blurred (TitleScene::Blurred), and
@@ -115,22 +126,33 @@ inline void ShadeY(ImDrawList* list, int first, float y0, float y1, ImVec4 top, 
   }
 }
 
-// A piece of frosted glass from a to b: a soft shadow under it, the scene
-// blurred through it, tinted dark green (`tint`: how dark), a sheen on its
-// upper half, light along its top edge and a darker line along its bottom.
+// A piece of frosted glass from a to b: a soft shadow round it, the scene
+// blurred through it, darkened nearly to black (`tint`: how dark), a sheen
+// on its upper part, light along its top edge and a darker line along its
+// bottom.
+// Drawn for little: the shadow only outside the glass (under it, it wouldn't
+// show), and the tint in the blurred scene's own colour (one layer instead of
+// two), so a page's glass costs about one pass over its area.
 inline void Glass(ImDrawList* list, ImVec2 a, ImVec2 b, float rounding, float scale,
                   float tint = 0.46f)
 {
-  for (int i = 5; i >= 1; --i)
+  // The shadow, for a page or a window (a small piece of glass has none):
+  // darkest next to the glass, fading out.
+  if (b.y - a.y > 80.0f * scale)
   {
-    const float spread = static_cast<float>(i) * 3.2f * scale;
-    list->AddRectFilled(ImVec2(a.x - spread * 0.4f, a.y + spread * 0.8f),
-                        ImVec2(b.x + spread * 0.4f, b.y + spread * 1.4f), IM_COL32(0, 12, 4, 14),
-                        rounding + spread);
+    constexpr int SHADOW_ALPHA[4] = {30, 18, 10, 5};
+    for (int i = 0; i < 4; ++i)
+    {
+      const float spread = static_cast<float>(i + 1) * 3.0f * scale;
+      list->AddRect(ImVec2(a.x - spread * 0.4f, a.y + spread * 0.4f),
+                    ImVec2(b.x + spread * 0.4f, b.y + spread * 1.1f),
+                    IM_COL32(0, 0, 0, SHADOW_ALPHA[i]), rounding + spread, 0, 3.2f * scale);
+    }
   }
   const Backdrop& backdrop = GlassBackdrop();
   const bool blurred = backdrop.blurred != ImTextureID_Invalid && backdrop.size.x > 0.0f &&
                        backdrop.size.y > 0.0f;
+  int first = list->VtxBuffer.Size;
   if (blurred)
   {
     const ImVec2 uv0((a.x - backdrop.origin.x) / backdrop.size.x,
@@ -139,18 +161,28 @@ inline void Glass(ImDrawList* list, ImVec2 a, ImVec2 b, float rounding, float sc
                      (b.y - backdrop.origin.y) / backdrop.size.y);
     list->AddImageRounded(ImTextureRef(backdrop.blurred), a, b, uv0, uv1, IM_COL32_WHITE,
                           rounding);
+    // The tint, darker towards the bottom: the scene's colour scaled down
+    // to about a fifth at the top and a tenth at the bottom (for a page's
+    // glass; darker the higher `tint`), so the glass reads as black with
+    // the scene's colours faint in it.
+    const float top = std::clamp(0.40f - 0.45f * tint, 0.06f, 0.40f);
+    const float bottom = top * 0.55f;
+    ShadeY(list, first, a.y, b.y, ImVec4(top, top, top, 1.0f),
+           ImVec4(bottom, bottom, bottom, 1.0f));
   }
-  // Without the blurred scene behind it, darker, so text still reads.
-  const float darkness = blurred ? tint : std::min(0.9f, tint + 0.35f);
-  int first = list->VtxBuffer.Size;
-  list->AddRectFilled(a, b, IM_COL32_WHITE, rounding);
-  ShadeY(list, first, a.y, b.y, ImVec4(0.03f, 0.10f, 0.05f, darkness - 0.06f),
-         ImVec4(0.01f, 0.04f, 0.02f, std::min(1.0f, darkness + 0.10f)));
+  else
+  {
+    // Without the blurred scene behind it, darker, so text still reads.
+    const float darkness = std::min(0.9f, tint + 0.35f);
+    list->AddRectFilled(a, b, IM_COL32_WHITE, rounding);
+    ShadeY(list, first, a.y, b.y, ImVec4(INK.x * 2.0f, INK.y * 2.0f, INK.z * 2.0f, darkness - 0.06f),
+           ImVec4(INK.x, INK.y, INK.z, std::min(1.0f, darkness + 0.10f)));
+  }
   first = list->VtxBuffer.Size;
-  const float middle = a.y + (b.y - a.y) * 0.5f;
-  list->AddRectFilled(a, ImVec2(b.x, middle), IM_COL32_WHITE, rounding,
+  const float sheen_bottom = a.y + std::min((b.y - a.y) * 0.4f, 160.0f * scale);
+  list->AddRectFilled(a, ImVec2(b.x, sheen_bottom), IM_COL32_WHITE, rounding,
                       ImDrawFlags_RoundCornersTop);
-  ShadeY(list, first, a.y, middle, ImVec4(1.0f, 1.0f, 1.0f, 0.10f),
+  ShadeY(list, first, a.y, sheen_bottom, ImVec4(1.0f, 1.0f, 1.0f, 0.10f),
          ImVec4(1.0f, 1.0f, 1.0f, 0.0f));
   list->AddRect(a, b, Colour(WHITE, 0.12f), rounding, 0, 1.0f);
   const float inset = std::min(rounding * 0.8f, (b.x - a.x) * 0.5f);
@@ -182,7 +214,7 @@ public:
     const float width = b.x - a.x;
     const float height = b.y - a.y;
     const float middle = (a.y + b.y) * 0.5f;
-    const ImU32 screen = Colour(ImVec4(0.01f, 0.04f, 0.02f, 1.0f), 0.96f);
+    const ImU32 screen = Colour(INK, 0.96f);
     const auto smooth = [](float x) {
       x = std::clamp(x, 0.0f, 1.0f);
       return x * x * (3.0f - 2.0f * x);
@@ -242,130 +274,219 @@ private:
   double m_started = -1.0;
 };
 
-// The carousel of pages, centred on centre_x with its bottom at `bottom`:
-// the page shown in the middle, big, in the logo's green-yellow; the ones
-// before and after it small at its sides (wrapping around); LB and RB at its
-// ends (Q and E on the keyboard); a dot for each page under it. Returns the
-// page clicked or chosen, or -1. focus_selected: the page shown takes the
-// keyboard and gamepad focus; focused: whether one of its names has it.
+// The other way: a piece of glass switching off like an old TV, where it was
+// (the page it held is gone): it shrinks to a bright line across its middle,
+// the line to a dot, and the dot fades.
+class TvSwitchOff
+{
+public:
+  static constexpr double SHRINK = 0.14;
+  static constexpr double LINE = 0.10;
+  static constexpr double DOT = 0.14;
+
+  void Start(double now, ImVec2 a, ImVec2 b)
+  {
+    m_started = now;
+    m_a = a;
+    m_b = b;
+  }
+  bool Active(double now) const
+  {
+    return m_started >= 0.0 && now < m_started + SHRINK + LINE + DOT;
+  }
+
+  void Draw(ImDrawList* list, float rounding, double now, float scale) const
+  {
+    if (!Active(now) || m_b.x <= m_a.x || m_b.y <= m_a.y)
+      return;
+    const auto smooth = [](float x) {
+      x = std::clamp(x, 0.0f, 1.0f);
+      return x * x * (3.0f - 2.0f * x);
+    };
+    const float t = static_cast<float>(now - m_started);
+    const float shrink = static_cast<float>(SHRINK);
+    const float line_time = static_cast<float>(LINE);
+    const float cx = (m_a.x + m_b.x) * 0.5f;
+    const float cy = (m_a.y + m_b.y) * 0.5f;
+    const float half_width = (m_b.x - m_a.x) * 0.5f;
+    const float half_height = (m_b.y - m_a.y) * 0.5f;
+    if (t < shrink)
+    {
+      // The glass closing on its middle, brighter as it closes.
+      const float k = smooth(t / shrink);
+      const float h = std::max(2.0f * scale, half_height * (1.0f - k));
+      const ImVec2 a(m_a.x, cy - h);
+      const ImVec2 b(m_b.x, cy + h);
+      Glass(list, a, b, std::min(rounding, h), scale);
+      list->AddRectFilled(a, b, Colour(WHITE, 0.45f * k), std::min(rounding, h));
+      list->AddRectFilled(ImVec2(a.x, cy - 1.5f * scale), ImVec2(b.x, cy + 1.5f * scale),
+                          Colour(WHITE, 0.9f * k));
+      return;
+    }
+    if (t < shrink + line_time)
+    {
+      // The line, getting shorter.
+      const float k = smooth((t - shrink) / line_time);
+      const float w = std::max(3.0f * scale, half_width * (1.0f - k));
+      list->AddRectFilled(ImVec2(cx - w, cy - 5.0f * scale), ImVec2(cx + w, cy + 5.0f * scale),
+                          Colour(CHART, 0.30f));
+      list->AddRectFilled(ImVec2(cx - w, cy - 1.5f * scale), ImVec2(cx + w, cy + 1.5f * scale),
+                          Colour(WHITE, 0.95f));
+      return;
+    }
+    // The dot, fading.
+    const float k = smooth((t - shrink - line_time) / static_cast<float>(DOT));
+    list->AddCircleFilled(ImVec2(cx, cy), (6.0f - 3.0f * k) * scale, Colour(CHART, 0.35f * (1.0f - k)));
+    list->AddCircleFilled(ImVec2(cx, cy), 3.0f * scale, Colour(WHITE, 1.0f - k));
+  }
+
+private:
+  double m_started = -1.0;
+  ImVec2 m_a{0.0f, 0.0f};
+  ImVec2 m_b{0.0f, 0.0f};
+};
+
+// The bar of pages along the bottom of the window, from `left` to `right`
+// with its bottom at `bottom`: dark glass under a line of the logo's
+// green-yellow, every page's name leaning in it, the page shown on a band of
+// that colour, LB and RB (Q and E on the keyboard) at the ends of the names.
+// The names shrink a little when the window is too narrow for them. Returns
+// the page clicked or chosen, or -1. focus_selected: the page shown takes the
+// keyboard and gamepad focus; focused: whether one of the names has it.
 inline float CarouselHeight(float scale)
 {
-  return 44.0f * scale + 16.0f * scale;
+  return 42.0f * scale;
 }
 
 inline int Carousel(const std::vector<const char*>& labels, int selected, ImFont* bold,
-                    float centre_x, float bottom, float scale, PadStyle style, bool keyboard,
-                    bool focus_selected, bool* focused)
+                    float left, float right, float bottom, float scale, PadStyle style,
+                    bool keyboard, bool focus_selected, bool* focused)
 {
   const int count = static_cast<int>(labels.size());
   if (count == 0)
     return -1;
-  const int previous = (selected + count - 1) % count;
-  const int next = (selected + 1) % count;
-  const std::string current = Capitals(labels[static_cast<std::size_t>(selected)]);
-  const std::string before = Capitals(labels[static_cast<std::size_t>(previous)]);
-  const std::string after = Capitals(labels[static_cast<std::size_t>(next)]);
-  const float height = 44.0f * scale;
-  const float big = 21.0f * scale;
-  const float small = 13.0f * scale;
-  const float glyph = 18.0f * scale;
+  const float height = CarouselHeight(scale);
+  const ImVec2 a(std::round(left), std::round(bottom - height));
+  const ImVec2 b(std::round(right), std::round(bottom));
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  // The bar: nearly black at 93%, so the scene shows through it a little
+  // (7%), with the line on top.
+  constexpr float BAR_OPACITY = 0.93f;
+  list->AddRectFilled(a, b, Colour(INK, BAR_OPACITY));
+  list->AddRectFilled(ImVec2(a.x, a.y + 2.5f * scale), ImVec2(b.x, a.y + 6.0f * scale),
+                      Colour(CHART, 0.14f));
+  list->AddRectFilled(a, ImVec2(b.x, a.y + 2.5f * scale), Colour(CHART));
+
+  // How wide everything is at the usual size, and how much it must shrink.
+  std::vector<std::string> names;
+  for (const char* label : labels)
+    names.push_back(Capitals(label));
+  const float glyph = 17.0f * scale;
   const float left_glyph = keyboard ? KeyCapWidth(bold, glyph, "Q")
                                     : PadButtonWidth(bold, glyph, style, PadButton::LeftShoulder);
   const float right_glyph = keyboard ? KeyCapWidth(bold, glyph, "E")
                                      : PadButtonWidth(bold, glyph, style, PadButton::RightShoulder);
-  const float pad = 14.0f * scale;
-  const float gap = 22.0f * scale;
-  const float current_width = TextSize(bold, big, current.c_str()).x + 16.0f * scale;
-  const float before_width = TextSize(bold, small, before.c_str()).x;
-  const float after_width = TextSize(bold, small, after.c_str()).x;
-  // The sides as wide as the wider one, so the page shown stays in the middle.
-  const float side = std::max(before_width, after_width);
-  const float width = pad + left_glyph + gap + side + gap + current_width + gap + side + gap +
-                      right_glyph + pad;
-  const ImVec2 a(std::round(centre_x - width * 0.5f), std::round(bottom - 16.0f * scale - height));
-  const ImVec2 b(a.x + width, a.y + height);
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  Glass(list, a, b, height * 0.5f, scale, 0.5f);
-  const float cy = a.y + height * 0.5f;
-  float x = a.x + pad;
+  const float glyph_gap = 14.0f * scale;
+  float size = 16.0f * scale;
+  float padding = 13.0f * scale;
+  const auto names_width = [&] {
+    float width = 0.0f;
+    for (const std::string& name : names)
+      width += TextSize(bold, size, name.c_str()).x + padding * 2.0f;
+    return width;
+  };
+  const float room = (b.x - a.x) - 24.0f * scale - left_glyph - right_glyph - glyph_gap * 2.0f;
+  if (const float natural = names_width(); natural > room && natural > 0.0f)
+  {
+    const float fit = std::max(0.6f, room / natural);
+    size *= fit;
+    padding *= fit;
+  }
+  const float total = left_glyph + glyph_gap + names_width() + glyph_gap + right_glyph;
+  const float cy = std::round((a.y + 2.5f * scale + b.y) * 0.5f);
+  float x = std::round((a.x + b.x - total) * 0.5f);
   if (keyboard)
     DrawKeyCap(list, bold, ImVec2(x, cy - glyph * 0.5f), glyph, "Q");
   else
     DrawPadButton(list, bold, ImVec2(x, cy - glyph * 0.5f), glyph, style, PadButton::LeftShoulder,
                   0.85f);
-  x += left_glyph + gap;
+  x += left_glyph + glyph_gap;
 
   int clicked = -1;
   bool any_focused = false;
-  // One name: an invisible button with its text drawn over it.
-  const auto name = [&](const char* id, const std::string& text, float size, float box_width,
-                        float box_x, int page, bool is_current) {
-    ImGui::SetCursorScreenPos(ImVec2(box_x, a.y + 4.0f * scale));
-    if (ImGui::InvisibleButton(id, ImVec2(box_width, height - 8.0f * scale),
-                               ImGuiButtonFlags_EnableNav))
-      clicked = page;
-    const bool hovered = ImGui::IsItemHovered();
-    const bool item_focused = ImGui::IsItemFocused();
+  const float band_height = height - 14.0f * scale;
+  const float lean = band_height * 0.26f;
+  for (int i = 0; i < count; ++i)
+  {
+    const std::string& name = names[static_cast<std::size_t>(i)];
+    const ImVec2 extent = TextSize(bold, size, name.c_str());
+    const float width = extent.x + padding * 2.0f;
+    const ImVec2 box_min(x, cy - band_height * 0.5f);
+    const ImVec2 box_max(x + width, cy + band_height * 0.5f);
+    ImGui::PushID(i);
+    ImGui::SetCursorScreenPos(box_min);
+    if (ImGui::InvisibleButton("##page", ImVec2(width, band_height), ImGuiButtonFlags_EnableNav))
+      clicked = i;
+    const bool is_current = i == selected;
+    const bool lit = ItemLit();
     if (is_current && focus_selected)
     {
       ImGui::FocusItem();
       ImGui::SetNavCursorVisible(true);
     }
-    any_focused = any_focused || item_focused;
-    const ImVec2 extent = TextSize(bold, size, text.c_str());
-    const ImVec2 at(box_x + (box_width - extent.x) * 0.5f - size * 0.06f, cy - extent.y * 0.5f);
+    any_focused = any_focused || ImGui::IsItemFocused();
+    ImGui::PopID();
+    // A leaning band: the page shown's, filled and glowing; another one's
+    // only while pointed at.
+    const ImVec2 p0(box_min.x + lean, box_min.y);
+    const ImVec2 p1(box_max.x + lean * 0.5f, box_min.y);
+    const ImVec2 p2(box_max.x - lean * 0.5f, box_max.y);
+    const ImVec2 p3(box_min.x - lean, box_max.y);
     if (is_current)
     {
-      if (item_focused)
-        list->AddRectFilled(ImVec2(box_x - 6.0f * scale, a.y + 6.0f * scale),
-                            ImVec2(box_x + box_width + 6.0f * scale, b.y - 6.0f * scale),
-                            Colour(CHART, 0.16f), (height - 12.0f * scale) * 0.5f);
-      AddLeaningText(list, bold, size, at, Colour(CHART), text.c_str());
+      for (int glow = 3; glow >= 1; --glow)
+      {
+        const float spread = static_cast<float>(glow) * 2.5f * scale;
+        list->AddQuadFilled(ImVec2(p0.x, p0.y - spread), ImVec2(p1.x + spread, p1.y - spread),
+                            ImVec2(p2.x + spread, p2.y + spread), ImVec2(p3.x - spread, p3.y + spread),
+                            Colour(CHART, 0.09f));
+      }
+      list->AddQuadFilled(p0, p1, p2, p3, Colour(CHART));
+      if (lit)
+        list->AddQuad(p0, p1, p2, p3, Colour(WHITE, 0.95f), 1.6f * scale);
     }
-    else
+    else if (lit)
     {
-      list->AddText(bold, size, at, Colour(WHITE, hovered || item_focused ? 0.95f : 0.5f),
-                    text.c_str());
+      list->AddQuadFilled(p0, p1, p2, p3, Colour(CHART, 0.16f));
+      list->AddQuad(p0, p1, p2, p3, Colour(CHART, 0.9f), 1.4f * scale);
     }
-  };
-  name("##before", before, small, side, x, previous, false);
-  x += side + gap;
-  name("##current", current, big, current_width, x, selected, true);
-  x += current_width + gap;
-  name("##after", after, small, side, x, next, false);
-  x += side + gap;
+    AddLeaningText(list, bold, size,
+                   ImVec2(std::floor(x + padding - size * 0.05f), std::floor(cy - extent.y * 0.5f)),
+                   is_current ? Colour(DEEP) : Colour(WHITE, lit ? 1.0f : 0.82f), name.c_str(),
+                   0.16f);
+    x += width;
+  }
+  x += glyph_gap;
   if (keyboard)
     DrawKeyCap(list, bold, ImVec2(x, cy - glyph * 0.5f), glyph, "E");
   else
     DrawPadButton(list, bold, ImVec2(x, cy - glyph * 0.5f), glyph, style,
                   PadButton::RightShoulder, 0.85f);
-  // The dots: one for each page, the one shown long.
-  const float dots_y = b.y + 9.0f * scale;
-  const float spacing = 14.0f * scale;
-  for (int i = 0; i < count; ++i)
-  {
-    const float dot_x = centre_x + (static_cast<float>(i) - static_cast<float>(count - 1) * 0.5f) *
-                                       spacing;
-    if (i == selected)
-      list->AddRectFilled(ImVec2(dot_x - 6.0f * scale, dots_y - 2.5f * scale),
-                          ImVec2(dot_x + 6.0f * scale, dots_y + 2.5f * scale), Colour(CHART),
-                          2.5f * scale);
-    else
-      list->AddCircleFilled(ImVec2(dot_x, dots_y), 2.5f * scale, Colour(WHITE, 0.6f));
-  }
   if (focused)
     *focused = any_focused;
   return clicked;
 }
 
-// The LAUNCH pill of the PLAY page: the A button (or Enter) and the label in
-// the logo's green-yellow, on glass, at the cursor; `height` tall.
+// The LAUNCH pill of the PLAY page: flat, in the logo's green-yellow, the A
+// button (or Enter) and the label in dark green, at the cursor; `height`
+// tall. Pointed at, a dark green ring round it (it sits on the scene's pale
+// sky).
 inline float LaunchPillWidth(ImFont* bold, float height, const char* label, bool keyboard)
 {
-  const float glyph = height * 0.6f;
+  const float glyph = height * 0.62f;
   const float glyph_width = keyboard ? KeyCapWidth(bold, glyph, "Enter") : glyph;
-  return height * 0.22f + glyph_width + height * 0.3f +
-         TextSize(bold, height * 0.5f, Capitals(label).c_str()).x + height * 0.55f;
+  return height * 0.2f + glyph_width + height * 0.28f +
+         TextSize(bold, height * 0.5f, Capitals(label).c_str()).x + height * 0.5f;
 }
 
 inline bool LaunchPill(const char* id, const char* label, ImFont* bold, float height,
@@ -375,21 +496,17 @@ inline bool LaunchPill(const char* id, const char* label, ImFont* bold, float he
   const ImVec2 a = ImGui::GetCursorScreenPos();
   const bool pressed =
       ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
-  const bool lit = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+  const bool lit = ItemLit();
   const ImVec2 b(a.x + width, a.y + height);
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float rounding = height * 0.5f;
-  for (int glow = 3; glow >= 1; --glow)
-  {
-    const float spread = static_cast<float>(glow) * 3.0f * scale;
-    list->AddRectFilled(ImVec2(a.x - spread, a.y - spread), ImVec2(b.x + spread, b.y + spread),
-                        Colour(CHART, lit ? 0.16f : 0.08f), rounding + spread);
-  }
-  Glass(list, a, b, rounding, scale, ImGui::IsItemActive() ? 0.75f : 0.62f);
-  list->AddRect(a, b, Colour(CHART, lit ? 1.0f : 0.8f), rounding, 0,
-                (lit ? 2.2f : 1.6f) * scale);
-  const float glyph = height * 0.6f;
-  const ImVec2 glyph_at(a.x + height * 0.22f, a.y + (height - glyph) * 0.5f);
+  list->AddRectFilled(a, b, Colour(CHART, ImGui::IsItemActive() ? 0.8f : 1.0f), rounding);
+  if (lit)
+    list->AddRect(ImVec2(a.x - 3.0f * scale, a.y - 3.0f * scale),
+                  ImVec2(b.x + 3.0f * scale, b.y + 3.0f * scale), Colour(DEEP, 0.9f),
+                  rounding + 3.0f * scale, 0, 2.0f * scale);
+  const float glyph = height * 0.62f;
+  const ImVec2 glyph_at(a.x + height * 0.2f, a.y + (height - glyph) * 0.5f);
   const float glyph_width = keyboard ? DrawKeyCap(list, bold, glyph_at, glyph, "Enter")
                                      : DrawPadButton(list, bold, glyph_at, glyph, style,
                                                      PadButton::South);
@@ -397,49 +514,100 @@ inline bool LaunchPill(const char* id, const char* label, ImFont* bold, float he
   const float size = height * 0.5f;
   const ImVec2 extent = TextSize(bold, size, text.c_str());
   AddLeaningText(list, bold, size,
-                 ImVec2(glyph_at.x + glyph_width + height * 0.3f, a.y + (height - extent.y) * 0.5f),
-                 Colour(CHART), text.c_str(), 0.14f);
+                 ImVec2(glyph_at.x + glyph_width + height * 0.28f,
+                        std::floor(a.y + (height - extent.y) * 0.5f)),
+                 Colour(DEEP), text.c_str(), 0.14f);
   return pressed;
 }
 
-// A small round glass button with a pad button's picture (or a key's) in
-// it, at the cursor; `caption` shows under it while it is pointed at or
-// focused. Returns true when clicked or chosen.
-inline bool RoundButton(const char* id, PadButton button, const char* key, const char* caption,
-                        ImFont* bold, float diameter, float scale, PadStyle style, bool keyboard)
+// A pad button's picture (or a key's) with its name beside it, `height`
+// tall, at the cursor (PLAY's Y and X): the name in dark green capitals
+// leaning like LAUNCH's, nothing behind them (they sit on the scene's pale
+// sky); pointed at, a dark green outline round both.
+inline float GlyphButtonWidth(ImFont* bold, float height, const char* key, const char* label,
+                              bool keyboard)
 {
+  const float glyph = keyboard && key ? KeyCapWidth(bold, height * 0.86f, key) : height;
+  return glyph + height * 0.32f + TextSize(bold, height * 0.58f, Capitals(label).c_str()).x +
+         height * 0.12f;
+}
+
+inline bool GlyphButton(const char* id, PadButton button, const char* key, const char* label,
+                        ImFont* bold, float height, float scale, PadStyle style, bool keyboard)
+{
+  const float width = GlyphButtonWidth(bold, height, key, label, keyboard);
   const ImVec2 a = ImGui::GetCursorScreenPos();
   const bool pressed =
-      ImGui::InvisibleButton(id, ImVec2(diameter, diameter), ImGuiButtonFlags_EnableNav);
-  const bool lit = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-  const ImVec2 b(a.x + diameter, a.y + diameter);
+      ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+  const bool lit = ItemLit();
   ImDrawList* list = ImGui::GetWindowDrawList();
-  Glass(list, a, b, diameter * 0.5f, scale, 0.55f);
-  if (lit)
-    list->AddCircle(ImVec2(a.x + diameter * 0.5f, a.y + diameter * 0.5f), diameter * 0.5f,
-                    Colour(CHART), 32, 1.8f * scale);
-  const float glyph = diameter * 0.56f;
-  const ImVec2 glyph_at(a.x + (diameter - glyph) * 0.5f, a.y + (diameter - glyph) * 0.5f);
+  float glyph_width = height;
   if (keyboard && key)
   {
-    const float key_width = KeyCapWidth(bold, glyph * 0.8f, key);
-    DrawKeyCap(list, bold, ImVec2(a.x + (diameter - key_width) * 0.5f, a.y + (diameter - glyph * 0.8f) * 0.5f),
-               glyph * 0.8f, key);
+    const float cap = height * 0.86f;
+    glyph_width = KeyCapWidth(bold, cap, key);
+    DrawKeyCap(list, bold, ImVec2(a.x, a.y + (height - cap) * 0.5f), cap, key);
   }
   else
   {
-    DrawPadButton(list, bold, glyph_at, glyph, style, button);
+    DrawPadButton(list, bold, a, height, style, button);
   }
-  if (lit && caption)
+  const std::string text = Capitals(label);
+  const float size = height * 0.58f;
+  const ImVec2 extent = TextSize(bold, size, text.c_str());
+  AddLeaningText(list, bold, size,
+                 ImVec2(a.x + glyph_width + height * 0.32f,
+                        std::floor(a.y + (height - extent.y) * 0.5f)),
+                 Colour(DEEP), text.c_str(), 0.14f);
+  if (lit)
   {
-    const float size = 13.0f * scale;
-    const ImVec2 extent = TextSize(bold, size, caption);
-    const ImVec2 at(a.x + (diameter - extent.x) * 0.5f - 8.0f * scale, b.y + 6.0f * scale);
-    Glass(list, at, ImVec2(at.x + extent.x + 16.0f * scale, at.y + extent.y + 6.0f * scale),
-          (extent.y + 6.0f * scale) * 0.5f, scale, 0.6f);
-    list->AddText(bold, size, ImVec2(at.x + 8.0f * scale, at.y + 3.0f * scale), Colour(WHITE),
-                  caption);
+    const float pad = 4.0f * scale;
+    list->AddRect(ImVec2(a.x - pad, a.y - pad), ImVec2(a.x + width + pad + 2.0f * scale, a.y + height + pad),
+                  Colour(DEEP, 0.9f), height * 0.5f + pad, 0, 2.0f * scale);
   }
+  return pressed;
+}
+
+// A button with its name leaning in a leaning outline (CHANGE, CANCEL on the
+// Controls page), at the cursor: the logo's green-yellow when pointed at or
+// chosen, filled with it when `filled`. Dims inside ImGui::BeginDisabled().
+inline float SlantButtonWidth(ImFont* bold, float height, const char* label)
+{
+  return std::ceil(TextSize(bold, height * 0.5f, Capitals(label).c_str()).x + height * 1.3f);
+}
+
+inline bool SlantButton(const char* id, const char* label, ImFont* bold, float height,
+                        float scale, bool filled = false)
+{
+  const std::string text = Capitals(label);
+  const float width = SlantButtonWidth(bold, height, label);
+  const ImVec2 a = ImGui::GetCursorScreenPos();
+  const bool pressed =
+      ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+  const bool lit = ItemLit();
+  const float alpha = ImGui::GetStyle().Alpha;  // lower while disabled
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  const float lean = height * 0.22f;
+  const ImVec2 p0(a.x + lean, a.y);
+  const ImVec2 p1(a.x + width, a.y);
+  const ImVec2 p2(a.x + width - lean, a.y + height);
+  const ImVec2 p3(a.x, a.y + height);
+  if (filled)
+    list->AddQuadFilled(p0, p1, p2, p3, Colour(CHART, (lit ? 1.0f : 0.88f) * alpha));
+  else if (lit)
+    list->AddQuadFilled(p0, p1, p2, p3, Colour(CHART, 0.14f * alpha));
+  else
+    list->AddQuadFilled(p0, p1, p2, p3, Colour(WHITE, 0.04f * alpha));
+  list->AddQuad(p0, p1, p2, p3,
+                filled || lit ? Colour(CHART, alpha) : Colour(WHITE, 0.45f * alpha),
+                (lit ? 2.0f : 1.4f) * scale);
+  const float size = height * 0.5f;
+  const ImVec2 extent = TextSize(bold, size, text.c_str());
+  AddLeaningText(list, bold, size,
+                 ImVec2(std::floor(a.x + (width - extent.x) * 0.5f - size * 0.06f),
+                        std::floor(a.y + (height - extent.y) * 0.5f)),
+                 filled ? Colour(DEEP, alpha) : lit ? Colour(CHART, alpha) : Colour(WHITE, 0.9f * alpha),
+                 text.c_str(), 0.14f);
   return pressed;
 }
 
@@ -476,10 +644,11 @@ inline int SubPages(const char* id, const std::vector<const char*>& names, ImFon
     return 0;
   if (triggers)
   {
+    // Round and round, like the pages.
     if (ImGui::IsKeyPressed(ImGuiKey_GamepadL2, false))
-      shown = std::max(0, shown - 1);
+      shown = (shown + count - 1) % count;
     if (ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false))
-      shown = std::min(count - 1, shown + 1);
+      shown = (shown + 1) % count;
   }
   const float size = 15.0f * scale;
   const float gap = 30.0f * scale;
@@ -495,7 +664,7 @@ inline int SubPages(const char* id, const std::vector<const char*>& names, ImFon
     if (ImGui::InvisibleButton("##sub", ImVec2(text_width + 28.0f * scale, 30.0f * scale),
                                ImGuiButtonFlags_EnableNav))
       shown = i;
-    const bool lit = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    const bool lit = ItemLit();
     ImGui::PopID();
     if (i == shown)
       list->AddRectFilled(ImVec2(x - 14.0f * scale, line),
@@ -541,7 +710,7 @@ inline bool Switch(const char* label, bool* value)
       ImGuiButtonFlags_EnableNav);
   if (pressed)
     *value = !*value;
-  const bool lit = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+  const bool lit = ItemLit();
   ImDrawList* list = ImGui::GetWindowDrawList();
   const ImVec2 track(row ? a.x + row_width - width : a.x, a.y + (frame - height) * 0.5f);
   const ImVec2 track_end(track.x + width, track.y + height);
@@ -563,7 +732,7 @@ inline bool Switch(const char* label, bool* value)
     list->AddRectFilled(track, track_end, Colour(WHITE, 0.14f * (1.0f - slide)), height * 0.5f);
     list->AddRect(track, track_end, Colour(WHITE, 0.22f * (1.0f - slide)), height * 0.5f);
   }
-  if (lit)
+  if (lit && !row)
     list->AddRect(ImVec2(track.x - 2.0f * scale, track.y - 2.0f * scale),
                   ImVec2(track_end.x + 2.0f * scale, track_end.y + 2.0f * scale),
                   Colour(CHART, 0.8f), height * 0.5f + 2.0f * scale, 0, 1.5f * scale);
@@ -596,7 +765,7 @@ inline bool BlocksSlider(const char* label, int* value, int lowest, int highest,
   ImGui::PopStyleColor(6);
   const ImVec2 a = ImGui::GetItemRectMin();
   const ImVec2 b(a.x + frame_width, ImGui::GetItemRectMax().y);
-  const bool lit = ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive();
+  const bool lit = ItemLit() || ImGui::IsItemActive();
   ImDrawList* list = ImGui::GetWindowDrawList();
   // Its label, which the unseen slider can't show.
   const char* label_end = ImGui::FindRenderedTextEnd(label);
@@ -642,6 +811,7 @@ struct RowState
 {
   bool active = false;  // in a section
   int rows = 0;         // rows drawn in it so far
+  float top = 0.0f;     // where the row being drawn starts (window y)
 };
 
 inline RowState& Rows()
@@ -668,15 +838,50 @@ inline bool InRows()
   return Rows().active;
 }
 
-// Before a row: the line under the row before it (none before the first).
+// Where the rows of the section being drawn were last frame, in its
+// window's storage (whatever IDs are pushed): row i from its top to its
+// bottom (window y), and whether it was lit.
+inline ImGuiID RowKey(unsigned kind, int row)
+{
+  return ImHashData(&row, sizeof(row), ImGui::GetCurrentWindow()->ID + kind);
+}
+inline ImGuiID RowTopKey(int row)
+{
+  return RowKey(0x524f5700u, row);
+}
+inline ImGuiID RowBottomKey(int row)
+{
+  return RowKey(0x524f5800u, row);
+}
+inline ImGuiID RowLitKey(int row)
+{
+  return RowKey(0x524f5900u, row);
+}
+
+// The row that ended: where it ended, for the next frame.
+inline void EndRow()
+{
+  RowState& rows = Rows();
+  if (rows.active && rows.rows > 0)
+  {
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    storage->SetFloat(RowTopKey(rows.rows - 1), rows.top);
+    storage->SetFloat(RowBottomKey(rows.rows - 1), ImGui::GetCursorPosY());
+  }
+}
+
+// Before a row: the line under the row before it (none before the first),
+// and the row lit as a whole while the mouse is over it, or the keyboard's
+// or a gamepad's focus is in it (where it was last frame).
 inline void RowLine()
 {
   RowState& rows = Rows();
   if (!rows.active)
     return;
+  const float scale = ImGui::GetStyle().FontScaleDpi;
   if (rows.rows > 0)
   {
-    const float scale = ImGui::GetStyle().FontScaleDpi;
+    EndRow();
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float y = at.y - ImGui::GetStyle().ItemSpacing.y * 0.5f - 1.0f;
     ImGui::GetWindowDrawList()->AddLine(ImVec2(at.x, y),
@@ -684,7 +889,58 @@ inline void RowLine()
                                         Colour(WHITE, 0.07f), 1.0f);
     ImGui::Dummy(ImVec2(0.0f, 3.0f * scale));
   }
+  rows.top = ImGui::GetCursorPosY();
+  ImGuiStorage* storage = ImGui::GetStateStorage();
+  const float top = storage->GetFloat(RowTopKey(rows.rows), -1.0f);
+  const float bottom = storage->GetFloat(RowBottomKey(rows.rows), -1.0f);
   ++rows.rows;
+  if (top < 0.0f || bottom <= top)
+    return;
+  ImGuiContext& g = *GImGui;
+  ImGuiWindow* window = ImGui::GetCurrentWindow();
+  const float spacing = ImGui::GetStyle().ItemSpacing.y;
+  const float x0 = window->DC.CursorStartPos.x;
+  const float y0 = window->Pos.y - window->Scroll.y;
+  // From a little over the row's first item to just over the next line.
+  const ImRect row(ImVec2(x0 - 6.0f * scale, y0 + top - 4.0f * scale),
+                   ImVec2(window->WorkRect.Max.x + 6.0f * scale,
+                          y0 + bottom - spacing * 0.5f - 2.0f));
+  const int index = rows.rows - 1;
+  bool lit = false;
+  if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId))
+  {
+    // A list or a window open over the page: the row stays as it was (a
+    // selector's list has the focus, and the mouse may be over it).
+    lit = storage->GetBool(RowLitKey(index), false);
+  }
+  else if (g.NavHighlightItemUnderNav)
+  {
+    // The keyboard's or a gamepad's focus in the row.
+    if (g.NavCursorVisible && g.NavWindow == window && g.NavId != 0)
+    {
+      const ImRect focus = ImGui::WindowRectRelToAbs(window, window->NavRectRel[g.NavLayer]);
+      lit = focus.Min.y < row.Max.y && focus.Max.y > row.Min.y;
+    }
+  }
+  else
+  {
+    lit = ImGui::IsWindowHovered(ImGuiHoveredFlags_None) && row.Contains(ImGui::GetIO().MousePos);
+  }
+  storage->SetBool(RowLitKey(index), lit);
+  if (lit)
+  {
+    // A little past the section's sides (its contents are clipped inside
+    // it), within the page.
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    const ImRect page = window->ParentWindow ? window->ParentWindow->InnerClipRect :
+                                               window->OuterRectClipped;
+    list->PushClipRect(page.Min, page.Max, false);
+    list->AddRectFilled(row.Min, row.Max, Colour(WHITE, 0.07f), 8.0f * scale);
+    list->AddRectFilled(ImVec2(row.Min.x, row.Min.y + (row.Max.y - row.Min.y) * 0.22f),
+                        ImVec2(row.Min.x + 3.0f * scale, row.Min.y + (row.Max.y - row.Min.y) * 0.78f),
+                        Colour(CHART), 1.5f * scale);
+    list->PopClipRect();
+  }
 }
 
 // The dots of a page's sub-pages, with LT and RT, centred on centre_x at y.
@@ -712,6 +968,32 @@ inline void PageDots(int count, int shown, ImFont* bold, float centre_x, float y
                0.8f);
 }
 
+// A strip across the bottom of a page saying what the control pointed at
+// does, where it neither covers the rows nor follows the pointer (as a
+// tooltip did, cut by the window's edge): the launcher's nearly black glass
+// with a lime edge on the left, the text wrapped to its width. Its bottom at
+// `bottom`, between left and right.
+inline void DescriptionStrip(ImDrawList* list, ImFont* font, float size, float left, float right,
+                             float bottom, const char* text, float scale)
+{
+  if (!list || !font || !text || !*text || right - left <= 0.0f)
+    return;
+  const float pad_x = 16.0f * scale;
+  const float pad_y = 10.0f * scale;
+  const float edge = 3.0f * scale;
+  const float wrap = std::max(1.0f, right - left - edge - pad_x * 2.0f);
+  const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, wrap, text);
+  const ImVec2 min(left, bottom - extent.y - pad_y * 2.0f);
+  const ImVec2 max(right, bottom);
+  list->PushClipRect(min, max, false);
+  list->AddRectFilled(min, max, Colour(INK, 0.94f), 6.0f * scale);
+  list->AddRectFilled(min, ImVec2(min.x + edge, max.y), Colour(CHART), 6.0f * scale,
+                      ImDrawFlags_RoundCornersLeft);
+  list->AddText(font, size, ImVec2(min.x + edge + pad_x, min.y + pad_y), Colour(WHITE, 0.86f), text,
+                nullptr, wrap);
+  list->PopClipRect();
+}
+
 // A selector in place of a drop-down list: ◀ value ▶. Left and right (the
 // arrows, the D-pad or the stick, or a click on ◀ or ▶) choose the one before
 // or after; A, Enter or a click in the middle opens the whole list. Used like
@@ -730,6 +1012,7 @@ struct SelectorState
   int target = -1;
   int counter = 0;
   bool hidden = false;
+  bool from_keys = false;  // the step came from the keyboard or a gamepad
 };
 
 inline SelectorState& CurrentSelector()
@@ -752,9 +1035,13 @@ inline bool BeginSelector(const char* id, const char* preview, ImGuiComboFlags f
   const ImGuiID item_id = ImGui::GetItemID();
   const bool hovered = ImGui::IsItemHovered();
   const bool focused = ImGui::IsItemFocused();
+  // Lit while pointed at, and while its list is open: seen, or unseen for
+  // the two frames of a step (the list has the focus then).
+  const bool stepping = state.id == item_id && state.phase != 0;
   const float arrow_zone = height * 1.1f;
   int step = 0;
   bool open_list = false;
+  bool step_from_keys = false;
   if (pressed)
   {
     const float mouse_x = ImGui::GetIO().MousePos.x;
@@ -785,6 +1072,7 @@ inline bool BeginSelector(const char* id, const char* preview, ImGuiComboFlags f
       // The arrows change the choice here instead of moving the focus.
       ImGui::NavMoveRequestCancel();
       step = left ? -1 : 1;
+      step_from_keys = true;
     }
   }
   const bool stepping_here = state.id == item_id && state.phase != 0;
@@ -794,6 +1082,7 @@ inline bool BeginSelector(const char* id, const char* preview, ImGuiComboFlags f
     state.id = item_id;
     state.step = step;
     state.phase = 1;
+    state.from_keys = step_from_keys;
     ImGui::OpenPopupEx(popup_id, ImGuiPopupFlags_None);
   }
   else if (open_list)
@@ -803,7 +1092,7 @@ inline bool BeginSelector(const char* id, const char* preview, ImGuiComboFlags f
   }
 
   // The look: an outlined pill, ◀ and ▶ at its ends, the value in the middle.
-  const bool lit = hovered || focused;
+  const bool lit = hovered || stepping || ImGui::IsPopupOpen(popup_id, ImGuiPopupFlags_None);
   ImDrawList* list = ImGui::GetWindowDrawList();
   const float rounding = height * 0.5f;
   if (lit)
@@ -856,8 +1145,9 @@ inline bool BeginSelector(const char* id, const char* preview, ImGuiComboFlags f
   state.counter = 0;
   if (hidden)
   {
-    // Stepping: the list opens unseen, away from the window.
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+    // Stepping: the list opens unseen, away from the window. Not quite 0:
+    // Dear ImGui skips a window whose alpha is 0, and the list must run.
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.001f);
     ImGui::SetNextWindowPos(ImVec2(-10000.0f, -10000.0f));
   }
   const bool open = ImGui::BeginComboPopup(popup_id, ImRect(a, b), ImGuiComboFlags_None);
@@ -889,6 +1179,7 @@ inline void EndSelector()
 {
   SelectorState& state = CurrentSelector();
   const bool hidden = state.hidden;
+  const bool from_keys = state.from_keys;
   if (hidden)
   {
     if (state.phase == 1)
@@ -916,7 +1207,13 @@ inline void EndSelector()
   }
   ImGui::EndCombo();
   if (hidden)
+  {
     ImGui::PopStyleVar();
+    // The unseen list took the focus for a moment: back on the selector,
+    // shown, so A opens it at once.
+    if (from_keys)
+      ImGui::SetNavCursorVisible(true);
+  }
 }
 
 // Where a point of the title scene's picture (0 to 1 across and down) is in

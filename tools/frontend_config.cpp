@@ -127,6 +127,12 @@ bool ParseBoolean(const std::string &value, bool *result) {
   return false;
 }
 
+// One of SupportedFpsCounters()' values.
+bool IsFpsCounter(std::string_view value) {
+  return value == "hidden" || value == "top-left" || value == "top-right" ||
+         value == "bottom-left" || value == "bottom-right";
+}
+
 fs::path ControllerConfigPath(const fs::path &user_directory) {
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
   return user_directory / "Config" / "GCPadNew.ini";
@@ -320,6 +326,17 @@ WindowDimensions WindowSizeOf(std::string_view value) {
   return size;
 }
 
+const std::vector<FpsCounterOption> &SupportedFpsCounters() {
+  static const std::vector<FpsCounterOption> counters = {
+      {MODERNGEKKO_UI_TEXT("Hidden"), "hidden"},
+      {MODERNGEKKO_UI_TEXT("Top left"), "top-left"},
+      {MODERNGEKKO_UI_TEXT("Top right"), "top-right"},
+      {MODERNGEKKO_UI_TEXT("Bottom left"), "bottom-left"},
+      {MODERNGEKKO_UI_TEXT("Bottom right"), "bottom-right"},
+  };
+  return counters;
+}
+
 const std::vector<ScreenshotResolutionOption> &SupportedScreenshotResolutions() {
   // Up to 8x: the picture is drawn at it and then copied twice (to scale it
   // to the screen's shape and to read it back), which at 12x asks for more
@@ -399,7 +416,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
   const fs::path path = user_directory / "config.ini";
   if (!fs::exists(path) && create_if_missing) {
     std::string error;
-    if (!SaveConfig(user_directory, FIRST_RUN_RESOLUTION, true, {}, &error))
+    if (!SaveConfig(user_directory, FIRST_RUN_RESOLUTION, "hidden", {}, &error))
       return {.error = std::move(error)};
   }
 
@@ -446,9 +463,11 @@ ConfigResult LoadConfig(const fs::path &user_directory,
       if (config.controllers.size() <= index)
         config.controllers.resize(index + 1);
       config.controllers[index] = raw_value;
-    } else if (key == "show_fps_in_title") {
-      if (!ParseBoolean(value, &config.show_fps_in_title))
-        return {.error = "show_fps_in_title must be true or false"};
+    } else if (key == "fps_counter") {
+      if (!IsFpsCounter(value))
+        return {.error = "fps_counter must be hidden, top-left, top-right, bottom-left or "
+                         "bottom-right"};
+      config.fps_counter = value;
     } else if (key == "fullscreen") {
       if (!ParseBoolean(value, &config.fullscreen))
         return {.error = "fullscreen must be true or false"};
@@ -462,11 +481,11 @@ ConfigResult LoadConfig(const fs::path &user_directory,
         return {.error = "custom_aspect must be width:height, such as 21:9"};
       config.custom_aspect =
           std::to_string(custom->width) + ':' + std::to_string(custom->height);
-    } else if (key == "border") {
+    } else if (key == "border_4_3") {
       // Any id is kept: a border the build doesn't have just shows none.
       config.game_border = NormalizeBorderSetting(raw_value);
       if (config.game_border.empty())
-        return {.error = "border must be none, random or a border's id"};
+        return {.error = "border_4_3 must be none, random or a border's id"};
     } else if (key == "language") {
       config.language = NormalizeLanguage(raw_value);
       if (config.language.empty())
@@ -647,7 +666,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
   const std::string game_border = NormalizeBorderSetting(config.game_border);
   if (game_border.empty()) {
     if (error)
-      *error = "border must be none, random or a border's id";
+      *error = "border_4_3 must be none, random or a border's id";
     return false;
   }
   const std::string language = NormalizeLanguage(config.language);
@@ -676,6 +695,11 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
       config.screenshot_resolution.find_first_of(" \t\r\n=") != std::string::npos) {
     if (error)
       *error = "screenshot_resolution must be game or a resolution";
+    return false;
+  }
+  if (!IsFpsCounter(config.fps_counter)) {
+    if (error)
+      *error = "fps_counter must be hidden, top-left, top-right, bottom-left or bottom-right";
     return false;
   }
   if (config.window_size.empty() ||
@@ -717,19 +741,22 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
        << "# The game window out of fullscreen: auto (fits the screen) or a\n"
        << "# size such as 1280x720\n"
        << "window_size=" << config.window_size << '\n'
-       << "# 16:9, 4:3 or custom (16:9 and 4:3 fill the window)\n"
+       << "# 16:9, 4:3 or custom (16:9 and 4:3 fill the window, but a 4:3 game\n"
+       << "# with a border keeps its shape)\n"
        << "aspect_ratio=" << aspect_ratio << '\n'
        << "# The shape for custom, width:height (from 1:1 to 6:1), such as 21:9\n"
        << "custom_aspect=" << custom_aspect->width << ':' << custom_aspect->height << '\n'
-       << "# Pictures beside a 4:3 game: none, random or a border's id\n"
-       << "border=" << game_border << '\n'
+       << "# Pictures beside a 4:3 game: none (it fills the window), random or a\n"
+       << "# border's id\n"
+       << "border_4_3=" << game_border << '\n'
        << "# Picture effect: none, remaster, outline (anime) or crt\n"
        << "effect=" << config.effect << '\n'
        << "# Screenshots (F9 or the in-game menu): game, 1920x1080, 2560x1440,\n"
        << "# 3840x2160 or 5120x2880, never below the game's own resolution\n"
        << "screenshot_resolution=" << config.screenshot_resolution << '\n'
-       << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false")
-       << '\n'
+       << "# The FPS counter over the game: hidden, top-left, top-right,\n"
+       << "# bottom-left or bottom-right\n"
+       << "fps_counter=" << config.fps_counter << '\n'
        << "[Audio]\n"
        << "# The game's volume: 0 (silent) to 100\n"
        << "game_volume=" << config.game_volume << '\n'
@@ -766,13 +793,13 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
 }
 
 bool SaveConfig(const fs::path &user_directory, std::string_view resolution,
-                bool show_fps_in_title, std::string_view controller,
+                std::string_view fps_counter, std::string_view controller,
                 std::string *error) {
   ConfigResult config = LoadConfig(user_directory, false);
   if (!config)
     config = {};
   config.resolution = resolution;
-  config.show_fps_in_title = show_fps_in_title;
+  config.fps_counter = fps_counter;
   config.controller = controller;
   config.controllers.clear();
   if (!controller.empty())

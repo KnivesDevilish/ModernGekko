@@ -24,12 +24,12 @@ int main() {
 
   std::string error;
   const std::string controller = "SDL/0/Test Controller";
-  if (!moderngekko::frontend::SaveConfig(directory, "1920x1080", false,
+  if (!moderngekko::frontend::SaveConfig(directory, "1920x1080", "top-right",
                                          controller, &error))
     return 1;
 
   const auto loaded = moderngekko::frontend::LoadConfig(directory, false);
-  if (!loaded || loaded.dolphin_scale != 3 || loaded.show_fps_in_title ||
+  if (!loaded || loaded.dolphin_scale != 3 || loaded.fps_counter != "top-right" ||
       loaded.controller != controller ||
       loaded.graphics_backend != "Vulkan" || loaded.aspect_ratio != "16:9") {
     return 2;
@@ -263,7 +263,7 @@ int main() {
     if (!moderngekko::frontend::SaveConfig(aspect, aspect_config, &error) ||
         moderngekko::frontend::LoadConfig(aspect, false).aspect_ratio != "4:3")
       return 19;
-    if (!moderngekko::frontend::SaveConfig(aspect, "1920x1080", true, controller,
+    if (!moderngekko::frontend::SaveConfig(aspect, "1920x1080", "hidden", controller,
                                            &error) ||
         moderngekko::frontend::LoadConfig(aspect, false).aspect_ratio != "4:3")
       return 20;
@@ -324,7 +324,7 @@ int main() {
     auto language_config = moderngekko::frontend::LoadConfig(language, false);
     language_config.language = "es";
     if (!moderngekko::frontend::SaveConfig(language, language_config, &error) ||
-        !moderngekko::frontend::SaveConfig(language, "1920x1080", true, controller,
+        !moderngekko::frontend::SaveConfig(language, "1920x1080", "hidden", controller,
                                            &error) ||
         moderngekko::frontend::LoadConfig(language, false).language != "es")
       return 26;
@@ -359,7 +359,7 @@ int main() {
       return 29;
     music_config.music_volume = 0;
     if (!moderngekko::frontend::SaveConfig(music, music_config, &error) ||
-        !moderngekko::frontend::SaveConfig(music, "1920x1080", true, controller, &error) ||
+        !moderngekko::frontend::SaveConfig(music, "1920x1080", "hidden", controller, &error) ||
         moderngekko::frontend::LoadConfig(music, false).music_volume != 0)
       return 30;
     music_config.music_volume = 101;
@@ -382,7 +382,7 @@ int main() {
       return 33;
     updates_config.check_for_updates = false;
     if (!moderngekko::frontend::SaveConfig(updates, updates_config, &error) ||
-        !moderngekko::frontend::SaveConfig(updates, "1920x1080", true, controller, &error) ||
+        !moderngekko::frontend::SaveConfig(updates, "1920x1080", "hidden", controller, &error) ||
         moderngekko::frontend::LoadConfig(updates, false).check_for_updates)
       return 34;
     {
@@ -393,16 +393,23 @@ int main() {
       return 35;
   }
 
-  // 4:3 border: random until chosen, then saved, kept by the short
-  // SaveConfig, read in any case; any id is kept, but not two words.
+  // 4:3 border: none until chosen, then saved, kept by the short
+  // SaveConfig, read in any case; any id is kept, but not two words. The
+  // border key of older versions, random for everyone, isn't read.
   {
     const fs::path border = directory / "border";
     auto border_config = moderngekko::frontend::LoadConfig(border, true);
-    if (border_config.game_border != "random")
+    if (border_config.game_border != "none")
+      return 38;
+    {
+      std::ofstream file(border / "config.ini", std::ios::trunc);
+      file << "[Video]\nresolution=1920x1080\nborder=random\n";
+    }
+    if (moderngekko::frontend::LoadConfig(border, false).game_border != "none")
       return 38;
     border_config.game_border = "green-grid";
     if (!moderngekko::frontend::SaveConfig(border, border_config, &error) ||
-        !moderngekko::frontend::SaveConfig(border, "1920x1080", true, controller, &error) ||
+        !moderngekko::frontend::SaveConfig(border, "1920x1080", "hidden", controller, &error) ||
         moderngekko::frontend::LoadConfig(border, false).game_border != "green-grid")
       return 39;
     border_config.game_border = "two words";
@@ -410,13 +417,13 @@ int main() {
       return 40;
     {
       std::ofstream file(border / "config.ini", std::ios::trunc);
-      file << "[Video]\nresolution=1920x1080\nborder = None\n";
+      file << "[Video]\nresolution=1920x1080\nborder_4_3 = None\n";
     }
     if (moderngekko::frontend::LoadConfig(border, false).game_border != "none")
       return 41;
     {
       std::ofstream file(border / "config.ini", std::ios::trunc);
-      file << "[Video]\nresolution=1920x1080\nborder=../sonic\n";
+      file << "[Video]\nresolution=1920x1080\nborder_4_3=../sonic\n";
     }
     if (moderngekko::frontend::LoadConfig(border, false))
       return 42;
@@ -439,7 +446,7 @@ int main() {
     if (loaded.effect != "crt" || loaded.game_volume != 35)
       return 47;
     // The short SaveConfig the Settings page uses keeps them.
-    if (!moderngekko::frontend::SaveConfig(effect, "1920x1080", true, controller, &error) ||
+    if (!moderngekko::frontend::SaveConfig(effect, "1920x1080", "hidden", controller, &error) ||
         moderngekko::frontend::LoadConfig(effect, false).effect != "crt" ||
         moderngekko::frontend::LoadConfig(effect, false).game_volume != 35)
       return 48;
@@ -580,6 +587,30 @@ int main() {
       return 122;
     if (!moderngekko::frontend::LoadConfig(directory, false).mods.empty())
       return 123;
+  }
+
+  // The FPS counter: an earlier version's show_fps_in_title is left out (the
+  // counter stays hidden), a corner it doesn't know is an error, and every
+  // corner comes back through a save.
+  {
+    const fs::path counter = directory / "counter";
+    fs::create_directories(counter);
+    std::ofstream(counter / "config.ini", std::ios::trunc)
+        << "[Video]\nresolution=1920x1080\nshow_fps_in_title=true\n";
+    const auto old = moderngekko::frontend::LoadConfig(counter, false);
+    if (!old || old.fps_counter != "hidden")
+      return 130;
+    std::ofstream(counter / "config.ini", std::ios::trunc)
+        << "[Video]\nresolution=1920x1080\nfps_counter=middle\n";
+    if (moderngekko::frontend::LoadConfig(counter, false))
+      return 131;
+    for (const auto &option : moderngekko::frontend::SupportedFpsCounters()) {
+      moderngekko::frontend::ConfigResult corner_config = loaded;
+      corner_config.fps_counter = option.value;
+      if (!moderngekko::frontend::SaveConfig(counter, corner_config, &error) ||
+          moderngekko::frontend::LoadConfig(counter, false).fps_counter != option.value)
+        return 132;
+    }
   }
 
   fs::remove_all(directory);

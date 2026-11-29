@@ -14,6 +14,10 @@
 // once it is about to open its window: only then does the launcher go over
 // other windows (over the game's, until that has its first picture), so a
 // long loading doesn't keep it over everything the player turns to.
+//
+// As the launcher steps aside it removes the file it named: the Netplay
+// lobby waits for that to show its window, so the window never covers the
+// loading screen (LauncherSteppedAside).
 
 #include <algorithm>
 #include <filesystem>
@@ -75,6 +79,14 @@ inline void TellLauncherProgress(const std::string& line)
 inline void TellLauncherFilesChecked(int percent)
 {
   TellLauncherProgress("files " + std::to_string(std::clamp(percent, 0, 100)));
+}
+
+// For the runner, after TellLauncherGameShown: the launcher has stepped
+// aside (it removed the file), or there is no launcher to wait for.
+inline bool LauncherSteppedAside()
+{
+  std::error_code ignored;
+  return LauncherReadyFile().empty() || !std::filesystem::exists(LauncherReadyFile(), ignored);
 }
 
 // The runner is about to open its window (the game's, or the Netplay

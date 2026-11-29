@@ -108,10 +108,11 @@ set(MODERNGEKKO_LAUNCHER_BANNER_LAYERS "" CACHE PATH
 # place.
 set(MODERNGEKKO_LAUNCHER_TITLE_SCREEN "" CACHE PATH
     "Optional folder with the launcher's title screen (layout.txt, its PNGs and sound)")
-set(MODERNGEKKO_LAUNCHER_CONTROLLER_ART "" CACHE FILEPATH
-    "Optional PNG of the SR-Source controller drawing for the Controls page tester")
-set(MODERNGEKKO_LAUNCHER_KEYBOARD_ART "" CACHE FILEPATH
-    "Optional PNG of the SR-Source keyboard drawing for the Controls page tester")
+# A folder with the Controls page's drawings (pad-xbox.png, pad-playstation.png
+# and keyboard.png), copied to Resources/controls. The positions of their
+# buttons and keys are in tools/moderngekko_launcher.cpp.
+set(MODERNGEKKO_LAUNCHER_CONTROLS_ART "" CACHE PATH
+    "Optional folder with the Controls page's gamepad and keyboard drawings")
 set(MODERNGEKKO_LAUNCHER_MODS_ART "" CACHE FILEPATH
     "Optional PNG shown in the EXPANSIONS panel of the launcher's Mods & expansions page")
 set(MODERNGEKKO_LOBBY_ART "" CACHE FILEPATH
@@ -841,6 +842,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         tools/dol_patch.cpp
         tools/launcher_music.cpp
         tools/third_party/stb_vorbis.c
+        tools/launcher_picture.cpp
         tools/launcher_preview_video.cpp
         tools/launcher_process.cpp
         tools/launcher_update.cpp
@@ -964,15 +966,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     # (tools/launcher_title.hpp).
     moderngekko_add_resource_folder(moderngekko-launcher "${MODERNGEKKO_LAUNCHER_TITLE_SCREEN}"
                                     title)
-    # The Controls page tester draws Resources/launcher-controller.png and lights
-    # up its buttons; the button positions in the launcher match that drawing.
-    # Without it the tester shows the button list alone.
-    moderngekko_add_resource(moderngekko-launcher "${MODERNGEKKO_LAUNCHER_CONTROLLER_ART}"
-                             launcher-controller.png)
-    # Same for the keyboard: Resources/launcher-keyboard.png, with the key
-    # positions in the launcher matching that drawing.
-    moderngekko_add_resource(moderngekko-launcher "${MODERNGEKKO_LAUNCHER_KEYBOARD_ART}"
-                             launcher-keyboard.png)
+    # Resources/controls: the Controls page's drawings, which light up the
+    # buttons and keys held. Without them the page shows its list alone.
+    moderngekko_add_resource_folder(moderngekko-launcher "${MODERNGEKKO_LAUNCHER_CONTROLS_ART}"
+                                    controls)
     # Resources/launcher-mods.png: the picture of the Mods & expansions page's
     # EXPANSIONS panel. Without it the panel is text only.
     moderngekko_add_resource(moderngekko-launcher "${MODERNGEKKO_LAUNCHER_MODS_ART}"
@@ -1281,6 +1278,15 @@ if(BUILD_TESTING)
     target_compile_features(moderngekko_launcher_title_test PRIVATE cxx_std_23)
     add_test(NAME moderngekko.launcher_title
              COMMAND moderngekko_launcher_title_test)
+
+    # Header-only: the Controls page's button changes in the profile.
+    add_executable(moderngekko_launcher_controls_test
+        tests/launcher_controls_test.cpp)
+    target_include_directories(moderngekko_launcher_controls_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+    target_compile_features(moderngekko_launcher_controls_test PRIVATE cxx_std_23)
+    add_test(NAME moderngekko.launcher_controls
+             COMMAND moderngekko_launcher_controls_test)
 
     add_executable(moderngekko_launcher_transition_test
         tests/launcher_transition_test.cpp)

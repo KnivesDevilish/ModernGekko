@@ -11,7 +11,8 @@
 // primary monitor, in its middle (src/runtime/window_size.hpp), or in the
 // middle of the launcher's window, on its monitor, when the launcher names it
 // (RuntimeConfig::centre_on_window), with the program's icon
-// (Resources/app-icon.png, MODERNGEKKO_APP_ICON), and asks for the focus once
+// (Resources/app-icon.png, MODERNGEKKO_APP_ICON), under every other window
+// while the launcher shows its loading screen, and asks for the focus once
 // the launcher has stepped aside. Alt+Enter (fullscreen) and Ctrl+Esc (quit)
 // stay.
 
@@ -149,8 +150,12 @@ private:
   // Waiting for the launcher to step aside (FocusAfterLauncher), checked
   // every so often until then.
   bool m_focus_after_launcher = false;
+  // Kept under the other windows meanwhile (_NET_WM_STATE_BELOW).
+  bool m_below = false;
   std::chrono::steady_clock::time_point m_opened_at;
   std::chrono::steady_clock::time_point m_next_launcher_check;
+
+  void StopBeingBelow();
 };
 
 PlatformX11::~PlatformX11()
@@ -343,8 +348,19 @@ bool PlatformX11::Init()
     XSetWMClientMachine(m_display, m_window, &wmClientMachine);
   }
   SetWindowIcon(m_display, m_window);
-  XMapRaised(m_display, m_window);
+  // Opened from the launcher: under every other window until the launcher
+  // steps aside (FocusAfterLauncher), so it never covers the loading screen,
+  // however the window manager stacks a new window, and fullscreen too. Set
+  // before the window is shown, as window managers read it then.
   m_focus_after_launcher = moderngekko::detail::WindowToCentreOn() != 0;
+  if (m_focus_after_launcher)
+  {
+    Atom below = XInternAtom(m_display, "_NET_WM_STATE_BELOW", False);
+    XChangeProperty(m_display, m_window, XInternAtom(m_display, "_NET_WM_STATE", False), XA_ATOM,
+                    32, PropModeReplace, reinterpret_cast<unsigned char*>(&below), 1);
+    m_below = true;
+  }
+  XMapRaised(m_display, m_window);
   m_opened_at = std::chrono::steady_clock::now();
   XFlush(m_display);
   XSync(m_display, True);
@@ -425,11 +441,13 @@ void PlatformX11::FocusAfterLauncher()
   const auto now = std::chrono::steady_clock::now();
   if (now < m_next_launcher_check)
     return;
-  m_next_launcher_check = now + std::chrono::milliseconds(100);
+  // Often, so the window comes up right as the launcher goes.
+  m_next_launcher_check = now + std::chrono::milliseconds(20);
   // The launcher steps aside 40 seconds at most after the game starts.
   if (now - m_opened_at > std::chrono::minutes(2))
   {
     m_focus_after_launcher = false;
+    StopBeingBelow();
     return;
   }
   const Window launcher = static_cast<Window>(moderngekko::detail::WindowToCentreOn());
@@ -443,6 +461,7 @@ void PlatformX11::FocusAfterLauncher()
   if (shown)
     return;
   m_focus_after_launcher = false;
+  StopBeingBelow();
   Window focused = 0;
   int revert_to = 0;
   XGetInputFocus(m_display, &focused, &revert_to);
@@ -457,6 +476,27 @@ void PlatformX11::FocusAfterLauncher()
   event.xclient.data.l[1] = CurrentTime;
   XSendEvent(m_display, DefaultRootWindow(m_display), False,
              SubstructureRedirectMask | SubstructureNotifyMask, &event);
+  XFlush(m_display);
+}
+
+// Back among the other windows, on top (the window manager is asked, as
+// with any change of a shown window's state).
+void PlatformX11::StopBeingBelow()
+{
+  if (!m_below)
+    return;
+  m_below = false;
+  XEvent event{};
+  event.xclient.type = ClientMessage;
+  event.xclient.window = m_window;
+  event.xclient.message_type = XInternAtom(m_display, "_NET_WM_STATE", False);
+  event.xclient.format = 32;
+  event.xclient.data.l[0] = 0;  // _NET_WM_STATE_REMOVE
+  event.xclient.data.l[1] = static_cast<long>(XInternAtom(m_display, "_NET_WM_STATE_BELOW", False));
+  event.xclient.data.l[3] = 1;  // from an application
+  XSendEvent(m_display, DefaultRootWindow(m_display), False,
+             SubstructureRedirectMask | SubstructureNotifyMask, &event);
+  XRaiseWindow(m_display, m_window);
   XFlush(m_display);
 }
 

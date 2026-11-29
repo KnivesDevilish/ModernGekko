@@ -7,10 +7,12 @@
 #include "button_glyphs.hpp"
 #include "launcher_music.hpp"
 #include "launcher_patch_notes.hpp"
+#include "launcher_picture.hpp"
 #include "launcher_gallery.hpp"
 #include "launcher_game_select.hpp"
 #include "launcher_arcade.hpp"
 #include "launcher_banner.hpp"
+#include "launcher_controls.hpp"
 #include "launcher_games.hpp"
 #include "launcher_line_break.hpp"
 #include "launcher_handoff.hpp"
@@ -57,6 +59,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -109,14 +112,10 @@ namespace
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
 constexpr std::string_view CONTROLLER_PROFILE_NAME = "GCPadNew.ini";
 constexpr std::string_view CONTROLLER_PROFILE_SECTION = "[GCPad1]";
-constexpr const char* REPLACE_PROFILE_BUTTON =
-    MODERNGEKKO_UI_TEXT("Replace with generated GameCube profile");
 constexpr const char* CONTROLLER_MAPPED_STATUS = MODERNGEKKO_UI_TEXT("1 GameCube controller mapped");
 #else
 constexpr std::string_view CONTROLLER_PROFILE_NAME = "WiimoteNew.ini";
 constexpr std::string_view CONTROLLER_PROFILE_SECTION = "[Wiimote1]";
-constexpr const char* REPLACE_PROFILE_BUTTON =
-    MODERNGEKKO_UI_TEXT("Replace with generated sideways profile");
 constexpr const char* CONTROLLER_MAPPED_STATUS = MODERNGEKKO_UI_TEXT("1 sideways Wii Remote mapped");
 #endif
 
@@ -1184,11 +1183,117 @@ void DrawCreditsRows(const char* id, std::span<const std::array<const char*, 2>>
   ImGui::EndTable();
 }
 
+// Whether font has a glyph for every character of text (UTF-8). The
+// launcher's Japanese font has only the characters its own texts use, so a
+// Japanese text from outside (a mod's mod.ini, thanks.txt) shows in English
+// instead when it has one the font lacks, rather than with boxes.
+bool FontDrawsAll(ImFont* font, std::string_view text)
+{
+  if (!font)
+    return false;
+  const char* at = text.data();
+  const char* const end = at + text.size();
+  while (at < end)
+  {
+    unsigned int character = 0;
+    const int length = ImTextCharFromUtf8(&character, at, end);
+    if (length <= 0)
+      return false;
+    at += length;
+    if (character >= 0x80 &&
+        (character > IM_UNICODE_CODEPOINT_MAX ||
+         !font->IsGlyphInFont(static_cast<ImWchar>(character))))
+      return false;
+  }
+  return true;
+}
+
+// A line of a credits file in Resources/title (music.txt, thanks.txt):
+// "name | what they did", or just the name. What they did may follow in
+// Spanish and Japanese too: "name | English | Español | 日本語".
+struct CreditLine
+{
+  std::string name;
+  std::vector<std::string> details;  // English, then Spanish and Japanese when there
+
+  // What they did in the launcher's language, or else in English (also for
+  // Japanese the font can't draw, FontDrawsAll).
+  const std::string& Detail() const
+  {
+    static const std::string none;
+    if (details.empty())
+      return none;
+    std::size_t index = 0;
+    switch (moderngekko::frontend::ActiveLanguage().load())
+    {
+    case moderngekko::frontend::Language::Spanish:
+      index = 1;
+      break;
+    case moderngekko::frontend::Language::Japanese:
+      index = 2;
+      break;
+    case moderngekko::frontend::Language::English:
+      break;
+    }
+    if (index == 2 && index < details.size() &&
+        (!ImGui::GetCurrentContext() || !FontDrawsAll(ImGui::GetFont(), details[index])))
+      index = 0;
+    return index < details.size() && !details[index].empty() ? details[index] : details.front();
+  }
+};
+
+// A credits file's lines; "#" starts a comment.
+std::vector<CreditLine> ReadCreditLines(const fs::path& path)
+{
+  std::vector<CreditLine> lines;
+  std::ifstream file(path);
+  const auto trim = [](std::string text) {
+    const auto first = text.find_first_not_of(" \t\r");
+    if (first == std::string::npos)
+      return std::string();
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+  };
+  std::string line;
+  while (std::getline(file, line))
+  {
+    line = trim(line);
+    if (line.empty() || line.front() == '#')
+      continue;
+    CreditLine credit;
+    std::size_t start = 0;
+    while (true)
+    {
+      const std::size_t bar = line.find('|', start);
+      std::string part = trim(line.substr(start, bar == std::string::npos ? std::string::npos
+                                                                         : bar - start));
+      if (start == 0)
+        credit.name = std::move(part);
+      else
+        credit.details.push_back(std::move(part));
+      if (bar == std::string::npos)
+        break;
+      start = bar + 1;
+    }
+    lines.push_back(std::move(credit));
+  }
+  return lines;
+}
+
+// The launcher's music (music.txt's line, which NOW PLAYING shows) and the
+// people the Credits page thanks (thanks.txt).
+struct CreditsThanks
+{
+  std::string music;
+  std::vector<CreditLine> people;
+};
+
 // Who made Sonic Riders: Source and what it is built on, credited as each
 // project credits itself (the READMEs of SR-Source and ModernGekko): the author and the version
-// side by side, then the projects and their licenses. version_section, when
-// set, draws the VERSION panel beside CREATED BY (DrawVersionSection).
-void DrawCreditsPage(ImFont* bold, const std::function<void()>& version_section = {})
+// side by side, then the people thanked (SPECIAL THANKS), then the projects and
+// their licenses. version_section, when set, draws the VERSION panel beside
+// CREATED BY (DrawVersionSection).
+void DrawCreditsPage(ImFont* bold, const CreditsThanks& thanks,
+                     const std::function<void()>& version_section = {})
 {
   DrawPageHeader(Tr("Credits"),
                  Tr("Sonic Riders: Source is an independent fan project. It is not affiliated "
@@ -1216,6 +1321,33 @@ void DrawCreditsPage(ImFont* bold, const std::function<void()>& version_section 
     version_section();
   if (top_columns)
     EndPageColumns();
+
+  // Everyone thanked: what they did, then their name (thanks.txt).
+  if (!thanks.people.empty())
+  {
+    BeginSection("##credits_thanks", Tr("SPECIAL THANKS"));
+    if (ImGui::BeginTable("##credits_thanks_rows", 2, ImGuiTableFlags_None))
+    {
+      ImGui::TableSetupColumn("what", ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn("who", ImGuiTableColumnFlags_WidthStretch);
+      for (const CreditLine& person : thanks.people)
+      {
+        // "Launcher Music   SimplyChris"; just the name when the line says
+        // nothing else.
+        const std::string& what = person.Detail();
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushFont(bold, 0.0f);
+        ImGui::TextUnformatted(what.empty() ? person.name.c_str() : what.c_str());
+        ImGui::PopFont();
+        ImGui::TableNextColumn();
+        if (!what.empty())
+          DimWrappedText(person.name);
+      }
+      ImGui::EndTable();
+    }
+    EndSection();
+  }
 
   static constexpr std::array<std::array<const char*, 2>, 6> BUILT_ON = {{
       {"DolRecomp", MODERNGEKKO_UI_TEXT("Static recompilation framework")},
@@ -1665,8 +1797,52 @@ std::optional<InputSource> ParseDolphinPadInput(std::string_view name)
   return std::nullopt;
 }
 
-// Keyboard keys as Dolphin's backends name them; X11, DirectInput and macOS
-// spell some of them differently.
+// Keyboard keys as Dolphin's backends name them: X11's (Linux), DirectInput's
+// (Windows) and macOS'. Letters and digits are their own names. The
+// Controls page writes the names of this system's backend; the tester reads
+// any of them.
+struct DolphinKeyName
+{
+  SDL_Scancode key;
+  std::string_view x11;
+  std::string_view windows;
+  std::string_view mac;
+};
+constexpr std::array<DolphinKeyName, 32> DOLPHIN_KEY_NAMES = {{
+    {SDL_SCANCODE_RETURN, "Return", "RETURN", "Return"},
+    {SDL_SCANCODE_ESCAPE, "Escape", "ESCAPE", "Escape"},
+    {SDL_SCANCODE_BACKSPACE, "BackSpace", "BACK", "Backspace"},
+    {SDL_SCANCODE_TAB, "Tab", "TAB", "Tab"},
+    {SDL_SCANCODE_SPACE, "space", "SPACE", "Space"},
+    {SDL_SCANCODE_LSHIFT, "Shift_L", "LSHIFT", "Left Shift"},
+    {SDL_SCANCODE_RSHIFT, "Shift_R", "RSHIFT", "Right Shift"},
+    {SDL_SCANCODE_LCTRL, "Control_L", "LCONTROL", "Left Control"},
+    {SDL_SCANCODE_RCTRL, "Control_R", "RCONTROL", "Right Control"},
+    {SDL_SCANCODE_LALT, "Alt_L", "LMENU", "Left Option"},
+    {SDL_SCANCODE_UP, "Up", "UP", "Up Arrow"},
+    {SDL_SCANCODE_DOWN, "Down", "DOWN", "Down Arrow"},
+    {SDL_SCANCODE_LEFT, "Left", "LEFT", "Left Arrow"},
+    {SDL_SCANCODE_RIGHT, "Right", "RIGHT", "Right Arrow"},
+    {SDL_SCANCODE_HOME, "Home", "HOME", "Home"},
+    {SDL_SCANCODE_END, "End", "END", "End"},
+    {SDL_SCANCODE_PAGEUP, "Prior", "PRIOR", "Page Up"},
+    {SDL_SCANCODE_PAGEDOWN, "Next", "NEXT", "Page Down"},
+    {SDL_SCANCODE_INSERT, "Insert", "INSERT", ""},
+    {SDL_SCANCODE_DELETE, "Delete", "DELETE", "Forward Delete"},
+    {SDL_SCANCODE_F1, "F1", "F1", "F1"},
+    {SDL_SCANCODE_F2, "F2", "F2", "F2"},
+    {SDL_SCANCODE_F3, "F3", "F3", "F3"},
+    {SDL_SCANCODE_F4, "F4", "F4", "F4"},
+    {SDL_SCANCODE_F5, "F5", "F5", "F5"},
+    {SDL_SCANCODE_F6, "F6", "F6", "F6"},
+    {SDL_SCANCODE_F7, "F7", "F7", "F7"},
+    {SDL_SCANCODE_F8, "F8", "F8", "F8"},
+    {SDL_SCANCODE_F9, "F9", "F9", "F9"},
+    {SDL_SCANCODE_F10, "F10", "F10", "F10"},
+    {SDL_SCANCODE_F11, "F11", "F11", "F11"},
+    {SDL_SCANCODE_F12, "F12", "F12", "F12"},
+}};
+
 std::optional<SDL_Scancode> ParseDolphinKey(std::string_view name)
 {
   if (name.size() == 1)
@@ -1679,30 +1855,55 @@ std::optional<SDL_Scancode> ParseDolphinKey(std::string_view name)
     if (c == '0')
       return SDL_SCANCODE_0;
   }
-  constexpr std::array<std::pair<std::string_view, SDL_Scancode>, 32> named_keys = {{
-      {"Return", SDL_SCANCODE_RETURN},     {"RETURN", SDL_SCANCODE_RETURN},
-      {"Up", SDL_SCANCODE_UP},             {"UP", SDL_SCANCODE_UP},
-      {"Up Arrow", SDL_SCANCODE_UP},       {"Down", SDL_SCANCODE_DOWN},
-      {"DOWN", SDL_SCANCODE_DOWN},         {"Down Arrow", SDL_SCANCODE_DOWN},
-      {"Left", SDL_SCANCODE_LEFT},         {"LEFT", SDL_SCANCODE_LEFT},
-      {"Left Arrow", SDL_SCANCODE_LEFT},   {"Right", SDL_SCANCODE_RIGHT},
-      {"RIGHT", SDL_SCANCODE_RIGHT},       {"Right Arrow", SDL_SCANCODE_RIGHT},
-      {"Shift_L", SDL_SCANCODE_LSHIFT},    {"LSHIFT", SDL_SCANCODE_LSHIFT},
-      {"Left Shift", SDL_SCANCODE_LSHIFT}, {"Shift_R", SDL_SCANCODE_RSHIFT},
-      {"RSHIFT", SDL_SCANCODE_RSHIFT},     {"Right Shift", SDL_SCANCODE_RSHIFT},
-      {"space", SDL_SCANCODE_SPACE},       {"SPACE", SDL_SCANCODE_SPACE},
-      {"Space", SDL_SCANCODE_SPACE},       {"Tab", SDL_SCANCODE_TAB},
-      {"TAB", SDL_SCANCODE_TAB},           {"Control_L", SDL_SCANCODE_LCTRL},
-      {"LCONTROL", SDL_SCANCODE_LCTRL},    {"Escape", SDL_SCANCODE_ESCAPE},
-      {"ESCAPE", SDL_SCANCODE_ESCAPE},     {"BackSpace", SDL_SCANCODE_BACKSPACE},
-      {"BACK", SDL_SCANCODE_BACKSPACE},    {"Backspace", SDL_SCANCODE_BACKSPACE},
-  }};
-  for (const auto& [key_name, scancode] : named_keys)
+  for (const DolphinKeyName& key : DOLPHIN_KEY_NAMES)
   {
-    if (name == key_name)
-      return scancode;
+    if (name == key.x11 || name == key.windows || (!key.mac.empty() && name == key.mac))
+      return key.key;
   }
   return std::nullopt;
+}
+
+// The name this system's Dolphin keyboard backend gives a key, for the
+// profile; empty for a key the Controls page doesn't write (Escape, which
+// cancels, and punctuation or the keypad, whose names depend on the
+// keyboard's layout). On Linux a letter or digit is the one the layout puts
+// on that key, as X11 names it.
+std::string DolphinKeyTerm(SDL_Scancode key)
+{
+  char letter = 0;
+#if defined(_WIN32) || defined(__APPLE__)
+  if (key >= SDL_SCANCODE_A && key <= SDL_SCANCODE_Z)
+    letter = static_cast<char>('A' + (key - SDL_SCANCODE_A));
+  else if (key >= SDL_SCANCODE_1 && key <= SDL_SCANCODE_9)
+    letter = static_cast<char>('1' + (key - SDL_SCANCODE_1));
+  else if (key == SDL_SCANCODE_0)
+    letter = '0';
+#else
+  if ((key >= SDL_SCANCODE_A && key <= SDL_SCANCODE_Z) ||
+      (key >= SDL_SCANCODE_1 && key <= SDL_SCANCODE_0))
+  {
+    const SDL_Keycode code = SDL_GetKeyFromScancode(key, SDL_KMOD_NONE, false);
+    if (code >= 'a' && code <= 'z')
+      letter = static_cast<char>(code - 'a' + 'A');
+    else if (code >= '0' && code <= '9')
+      letter = static_cast<char>(code);
+  }
+#endif
+  if (letter != 0)
+    return std::string(1, letter);
+  for (const DolphinKeyName& name : DOLPHIN_KEY_NAMES)
+  {
+    if (name.key != key || key == SDL_SCANCODE_ESCAPE)
+      continue;
+#if defined(_WIN32)
+    return std::string(name.windows);
+#elif defined(__APPLE__)
+    return std::string(name.mac);
+#else
+    return std::string(name.x11);
+#endif
+  }
+  return {};
 }
 
 // The tester understands the bindings the launcher writes: input names joined
@@ -1771,39 +1972,17 @@ void ParseBindingExpression(std::string_view expression, bool device_is_pad,
   finish_term();
 }
 
-// A spot of the controller drawing: a circle, a rectangle or a convex polygon,
-// in pixels of the drawing's 1024 x 1024 canvas.
-struct ArtHotspot
-{
-  std::size_t input;
-  int point_count;  // 1: circle at points[0], 2: rectangle, 3+: convex polygon
-  std::array<ImVec2, 6> points;
-  float radius;
-};
-
-// One row of the list beside the drawing; the stick and D-pad rows cover
-// several inputs.
-struct LegendRow
+// One row of the Controls page's list: a button of the emulated controller,
+// which CHANGE moves to another of the gamepad's buttons or another key. The
+// stick's directions are rows of the keyboard's sub-page only (an arrow for
+// their name): on a gamepad the stick is the stick.
+struct RemapRow
 {
   const char* label;
-  std::size_t first;
-  std::size_t last;
+  std::size_t input;  // ProfileInput
+  int arrow = 0;  // 1 up, 2 down, 3 left, 4 right (DrawArrowGlyph): a direction's row
+  int group = 0;  // 0 the buttons, 1 the stick, 2 the C-stick, 3 the D-pad
 };
-
-// Where the SR-Source controller drawing has each of its buttons. These belong
-// to that drawing: other artwork bundled with
-// MODERNGEKKO_LAUNCHER_CONTROLLER_ART needs its own positions here.
-constexpr float CONTROLLER_ART_CANVAS = 1024.0f;
-constexpr ImVec2 CONTROLLER_ART_MIN(40.0f, 258.0f);   // the drawing's bounds; the rest
-constexpr ImVec2 CONTROLLER_ART_MAX(984.0f, 854.0f);  // of the canvas is transparent
-constexpr std::array<ImVec2, 6> ART_LEFT_SHOULDER = {
-    {{189, 337}, {209, 314}, {244, 295}, {286, 284}, {336, 283}, {370, 312}}};
-constexpr std::array<ImVec2, 6> ART_RIGHT_SHOULDER = {
-    {{654, 312}, {720, 282}, {749, 286}, {785, 297}, {827, 325}, {834, 337}}};
-constexpr std::array<ImVec2, 6> ART_DPAD_UP = {{{256, 430}, {298, 498}}};
-constexpr std::array<ImVec2, 6> ART_DPAD_DOWN = {{{256, 532}, {298, 600}}};
-constexpr std::array<ImVec2, 6> ART_DPAD_LEFT = {{{193, 494}, {261, 536}}};
-constexpr std::array<ImVec2, 6> ART_DPAD_RIGHT = {{{293, 494}, {361, 536}}};
 
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
 // The GameCube controller inputs the tester shows, with the profile keys
@@ -1829,6 +2008,10 @@ enum ProfileInput : std::size_t
   INPUT_DPAD_DOWN,
   INPUT_DPAD_LEFT,
   INPUT_DPAD_RIGHT,
+  INPUT_CSTICK_UP,
+  INPUT_CSTICK_DOWN,
+  INPUT_CSTICK_LEFT,
+  INPUT_CSTICK_RIGHT,
   INPUT_COUNT,
 };
 
@@ -1852,57 +2035,48 @@ constexpr std::array<std::array<std::string_view, 3>, INPUT_COUNT> PROFILE_INPUT
     {"D-Pad/Down"},
     {"D-Pad/Left"},
     {"D-Pad/Right"},
+    {"C-Stick/Up"},
+    {"C-Stick/Down"},
+    {"C-Stick/Left"},
+    {"C-Stick/Right"},
 }};
-
-constexpr const char* PROFILE_LEGEND_TITLE = "GameCube";
 
 // What a keyboard key shows on the keyboard drawing: the button's name, or
-// an arrow (1 up, 2 down, 3 left, 4 right) for the stick and the D-pad.
+// an arrow (1 up, 2 down, 3 left, 4 right) for the stick, the D-pad and the
+// C-stick (yellow, like the GameCube's).
 constexpr std::array<const char*, INPUT_COUNT> INPUT_KEY_LABELS = {
     "A", "B", "X", "Y", "Z", "L", "R", "START", "C", "SELECT", "MENU",
-    "",  "",  "",  "",  "",  "",  "",  ""};
+    "",  "",  "",  "",  "",  "",  "",  "",  "",  "",  "",  ""};
 constexpr std::array<int, INPUT_COUNT> INPUT_KEY_ARROWS = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                                           1, 2, 3, 4, 1, 2, 3, 4};
+                                                           1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4};
+constexpr bool IsCStickInput(std::size_t input)
+{
+  return input >= INPUT_CSTICK_UP && input <= INPUT_CSTICK_RIGHT;
+}
 
-constexpr std::array<LegendRow, 12> LEGEND_ROWS = {{
-    {"A", INPUT_A, INPUT_A},
-    {"B", INPUT_B, INPUT_B},
-    {"X", INPUT_X, INPUT_X},
-    {"Y", INPUT_Y, INPUT_Y},
-    {"Z", INPUT_Z, INPUT_Z},
-    {"L", INPUT_L, INPUT_L},
-    {"R", INPUT_R, INPUT_R},
-    {"Start", INPUT_START, INPUT_START},
-    {MODERNGEKKO_UI_TEXT("Stick"), INPUT_STICK_UP, INPUT_DPAD_RIGHT},  // stick and D-pad
-    {"C", INPUT_C, INPUT_C},
-    {"Select", INPUT_SELECT, INPUT_SELECT},
-    {MODERNGEKKO_UI_TEXT("Menu"), INPUT_MENU, INPUT_MENU},
-}};
-
-// The drawing's six face buttons are A, B, C and X, Y, Z, and its shoulders
-// are L and R. GameCube has no C, Select (−) or menu (the triangle) button:
-// the profile keeps them apart (Extra/...) for mods. The D-pad arms light for
-// the stick as well as for the D-pad.
-constexpr std::array<ArtHotspot, 19> CONTROLLER_ART_HOTSPOTS = {{
-    {INPUT_A, 1, {{{646, 605}}}, 42},
-    {INPUT_B, 1, {{{735, 553}}}, 42},
-    {INPUT_X, 1, {{{599, 515}}}, 42},
-    {INPUT_Y, 1, {{{688, 461}}}, 42},
-    {INPUT_Z, 1, {{{786, 427}}}, 42},
-    {INPUT_C, 1, {{{831, 518}}}, 42},
-    {INPUT_R, 6, ART_RIGHT_SHOULDER, 0},
-    {INPUT_L, 6, ART_LEFT_SHOULDER, 0},
-    {INPUT_START, 1, {{{595, 405}}}, 22},   // +
-    {INPUT_SELECT, 1, {{{429, 405}}}, 22},  // −
-    {INPUT_MENU, 3, {{{512, 538}, {464, 643}, {560, 643}}}, 0},  // the triangle
-    {INPUT_STICK_UP, 2, ART_DPAD_UP, 0},
-    {INPUT_STICK_DOWN, 2, ART_DPAD_DOWN, 0},
-    {INPUT_STICK_LEFT, 2, ART_DPAD_LEFT, 0},
-    {INPUT_STICK_RIGHT, 2, ART_DPAD_RIGHT, 0},
-    {INPUT_DPAD_UP, 2, ART_DPAD_UP, 0},
-    {INPUT_DPAD_DOWN, 2, ART_DPAD_DOWN, 0},
-    {INPUT_DPAD_LEFT, 2, ART_DPAD_LEFT, 0},
-    {INPUT_DPAD_RIGHT, 2, ART_DPAD_RIGHT, 0},
+// Every input of the GameCube controller, on both sub-pages: the buttons,
+// then the stick, the C-stick and the D-pad, each by its four directions.
+constexpr std::array<RemapRow, 20> REMAP_ROWS = {{
+    {"A", INPUT_A},
+    {"B", INPUT_B},
+    {"X", INPUT_X},
+    {"Y", INPUT_Y},
+    {"Z", INPUT_Z},
+    {"L", INPUT_L},
+    {"R", INPUT_R},
+    {"START", INPUT_START},
+    {"", INPUT_STICK_UP, 1, 1},
+    {"", INPUT_STICK_DOWN, 2, 1},
+    {"", INPUT_STICK_LEFT, 3, 1},
+    {"", INPUT_STICK_RIGHT, 4, 1},
+    {"", INPUT_CSTICK_UP, 1, 2},
+    {"", INPUT_CSTICK_DOWN, 2, 2},
+    {"", INPUT_CSTICK_LEFT, 3, 2},
+    {"", INPUT_CSTICK_RIGHT, 4, 2},
+    {"", INPUT_DPAD_UP, 1, 3},
+    {"", INPUT_DPAD_DOWN, 2, 3},
+    {"", INPUT_DPAD_LEFT, 3, 3},
+    {"", INPUT_DPAD_RIGHT, 4, 3},
 }};
 #else
 // The Wii Remote inputs the tester shows, with the profile keys behind each one.
@@ -1938,68 +2112,157 @@ constexpr std::array<std::array<std::string_view, 3>, INPUT_COUNT> PROFILE_INPUT
     {"Shake/X", "Shake/Y", "Shake/Z"},
 }};
 
-constexpr const char* PROFILE_LEGEND_TITLE = "Wii Remote";
-
 constexpr std::array<const char*, INPUT_COUNT> INPUT_KEY_LABELS = {
     "A", "B", "1", "2", "\xE2\x88\x92", "+", "HOME", "", "", "", "", "SHAKE"};
 constexpr std::array<int, INPUT_COUNT> INPUT_KEY_ARROWS = {0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0};
+constexpr bool IsCStickInput(std::size_t) { return false; }
 
-constexpr std::array<LegendRow, 9> LEGEND_ROWS = {{
-    {"A", INPUT_A, INPUT_A},
-    {"B", INPUT_B, INPUT_B},
-    {"1", INPUT_1, INPUT_1},
-    {"2", INPUT_2, INPUT_2},
-    {"\xE2\x88\x92", INPUT_MINUS, INPUT_MINUS},
-    {"+", INPUT_PLUS, INPUT_PLUS},
-    {"HOME", INPUT_HOME, INPUT_HOME},
-    {MODERNGEKKO_UI_TEXT("D-Pad"), INPUT_UP, INPUT_RIGHT},
-    {MODERNGEKKO_UI_TEXT("Shake"), INPUT_SHAKE, INPUT_SHAKE},
-}};
-
-// Wii A and B on the shoulders, as the generated profile maps them, 1 and 2
-// on X (west) and A (south), and the shake on Z.
-constexpr std::array<ArtHotspot, 12> CONTROLLER_ART_HOTSPOTS = {{
-    {INPUT_A, 6, ART_LEFT_SHOULDER, 0},
-    {INPUT_B, 6, ART_RIGHT_SHOULDER, 0},
-    {INPUT_1, 1, {{{599, 515}}}, 42},
-    {INPUT_2, 1, {{{646, 605}}}, 42},
-    {INPUT_MINUS, 1, {{{429, 405}}}, 22},
-    {INPUT_PLUS, 1, {{{595, 405}}}, 22},
-    {INPUT_HOME, 3, {{{512, 566}, {554, 642}, {470, 642}}}, 0},  // centre triangle
-    {INPUT_UP, 2, ART_DPAD_UP, 0},
-    {INPUT_DOWN, 2, ART_DPAD_DOWN, 0},
-    {INPUT_LEFT, 2, ART_DPAD_LEFT, 0},
-    {INPUT_RIGHT, 2, ART_DPAD_RIGHT, 0},
-    {INPUT_SHAKE, 1, {{{786, 427}}}, 42},
+constexpr std::array<RemapRow, 7> REMAP_ROWS = {{
+    {"A", INPUT_A},
+    {"B", INPUT_B},
+    {"1", INPUT_1},
+    {"2", INPUT_2},
+    {"\xE2\x88\x92", INPUT_MINUS},
+    {"+", INPUT_PLUS},
+    {"HOME", INPUT_HOME},
 }};
 #endif
 
-// Where the SR-Source keyboard drawing (1768 x 608) has the keys the generated
-// profile uses: the top of each keycap. Keys missing here are still listed by
-// name when the drawing isn't bundled. Like the controller positions, these
-// belong to that drawing (MODERNGEKKO_LAUNCHER_KEYBOARD_ART).
-constexpr ImVec2 KEYBOARD_ART_SIZE(1768.0f, 608.0f);
+// The GameCube's C-stick is yellow: its rows and keys are drawn in it.
+constexpr ImU32 C_STICK_YELLOW = IM_COL32(246, 196, 32, 255);
+
+// The Controls page's drawings (Resources/controls,
+// MODERNGEKKO_LAUNCHER_CONTROLS_ART): a gamepad with Xbox's layout
+// (pad-xbox.png), one with PlayStation's (pad-playstation.png) and a keyboard
+// (keyboard.png). The positions below belong to those drawings, in the units
+// of their SVG: 1000 x 660 for the gamepads, 1864 x 658 for the keyboard (a
+// PNG may be any size of the same shape).
+constexpr ImVec2 PAD_ART_SIZE(1000.0f, 660.0f);
+constexpr ImVec2 KEYBOARD_ART_SIZE(1864.0f, 658.0f);
+
+// Where a gamepad button or trigger is on a gamepad drawing: a circle round
+// `min` (radius > 0), or the box from min to max.
+struct PadArtSpot
+{
+  int button;  // SDL_GamepadButton, or -1
+  int axis;    // SDL_GamepadAxis (a trigger), or -1
+  ImVec2 min;
+  ImVec2 max;
+  float radius;
+};
+
+// Where a key is on the keyboard drawing.
 struct KeyboardArtKey
 {
   SDL_Scancode key;
   ImVec2 min;
   ImVec2 max;
 };
-constexpr std::array<KeyboardArtKey, 14> KEYBOARD_ART_KEYS = {{
-    {SDL_SCANCODE_Q, {226, 156}, {320, 232}},
-    {SDL_SCANCODE_W, {330, 156}, {422, 232}},
-    {SDL_SCANCODE_E, {432, 156}, {524, 232}},
-    {SDL_SCANCODE_A, {246, 259}, {336, 334}},
-    {SDL_SCANCODE_S, {351, 259}, {439, 334}},
-    {SDL_SCANCODE_D, {455, 259}, {543, 334}},
-    {SDL_SCANCODE_LSHIFT, {56, 360}, {278, 433}},
-    {SDL_SCANCODE_RETURN, {1403, 260}, {1604, 332}},
-    {SDL_SCANCODE_BACKSPACE, {1422, 54}, {1594, 126}},
-    {SDL_SCANCODE_M, {928, 357}, {1000, 432}},
-    {SDL_SCANCODE_UP, {1528, 361}, {1612, 431}},
-    {SDL_SCANCODE_LEFT, {1428, 462}, {1512, 535}},
-    {SDL_SCANCODE_DOWN, {1537, 462}, {1619, 535}},
-    {SDL_SCANCODE_RIGHT, {1636, 462}, {1722, 535}},
+
+constexpr std::array<PadArtSpot, 17> XBOX_SPOTS = {{
+    {SDL_GAMEPAD_BUTTON_SOUTH, -1, {702.0f, 324.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_EAST, -1, {762.0f, 262.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_WEST, -1, {642.0f, 262.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_NORTH, -1, {702.0f, 200.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1, {160.0f, 96.0f}, {390.0f, 154.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1, {610.0f, 96.0f}, {840.0f, 154.0f}, 0.0f},
+    {-1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, {196.0f, 58.0f}, {346.0f, 96.0f}, 0.0f},
+    {-1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, {654.0f, 58.0f}, {804.0f, 96.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_BACK, -1, {424.0f, 246.0f}, {476.0f, 278.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_START, -1, {524.0f, 246.0f}, {576.0f, 278.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_GUIDE, -1, {500.0f, 186.0f}, {0.0f, 0.0f}, 30.0f},
+    {SDL_GAMEPAD_BUTTON_LEFT_STICK, -1, {298.0f, 262.0f}, {0.0f, 0.0f}, 50.0f},
+    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, -1, {606.0f, 384.0f}, {0.0f, 0.0f}, 50.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, -1, {372.0f, 320.0f}, {412.0f, 360.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, -1, {372.0f, 408.0f}, {412.0f, 448.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, -1, {328.0f, 364.0f}, {368.0f, 404.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, -1, {416.0f, 364.0f}, {456.0f, 404.0f}, 0.0f},
+}};
+constexpr std::array<PadArtSpot, 17> PLAYSTATION_SPOTS = {{
+    {SDL_GAMEPAD_BUTTON_SOUTH, -1, {702.0f, 324.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_EAST, -1, {762.0f, 262.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_WEST, -1, {642.0f, 262.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_NORTH, -1, {702.0f, 200.0f}, {0.0f, 0.0f}, 33.0f},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1, {160.0f, 96.0f}, {390.0f, 154.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1, {610.0f, 96.0f}, {840.0f, 154.0f}, 0.0f},
+    {-1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, {196.0f, 58.0f}, {346.0f, 96.0f}, 0.0f},
+    {-1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, {654.0f, 58.0f}, {804.0f, 96.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_BACK, -1, {412.0f, 220.0f}, {464.0f, 252.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_START, -1, {536.0f, 220.0f}, {588.0f, 252.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_GUIDE, -1, {500.0f, 352.0f}, {0.0f, 0.0f}, 22.0f},
+    {SDL_GAMEPAD_BUTTON_LEFT_STICK, -1, {392.0f, 392.0f}, {0.0f, 0.0f}, 50.0f},
+    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, -1, {608.0f, 392.0f}, {0.0f, 0.0f}, 50.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, -1, {278.0f, 198.0f}, {318.0f, 238.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, -1, {278.0f, 286.0f}, {318.0f, 326.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, -1, {234.0f, 242.0f}, {274.0f, 282.0f}, 0.0f},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, -1, {322.0f, 242.0f}, {362.0f, 282.0f}, 0.0f},
+}};
+constexpr std::array<KeyboardArtKey, 65> KEYBOARD_ART_KEYS = {{
+    {SDL_SCANCODE_ESCAPE, {40.0f, 40.0f}, {128.0f, 120.0f}},
+    {SDL_SCANCODE_GRAVE, {40.0f, 138.0f}, {128.0f, 218.0f}},
+    {SDL_SCANCODE_1, {138.0f, 138.0f}, {226.0f, 218.0f}},
+    {SDL_SCANCODE_2, {236.0f, 138.0f}, {324.0f, 218.0f}},
+    {SDL_SCANCODE_3, {334.0f, 138.0f}, {422.0f, 218.0f}},
+    {SDL_SCANCODE_4, {432.0f, 138.0f}, {520.0f, 218.0f}},
+    {SDL_SCANCODE_5, {530.0f, 138.0f}, {618.0f, 218.0f}},
+    {SDL_SCANCODE_6, {628.0f, 138.0f}, {716.0f, 218.0f}},
+    {SDL_SCANCODE_7, {726.0f, 138.0f}, {814.0f, 218.0f}},
+    {SDL_SCANCODE_8, {824.0f, 138.0f}, {912.0f, 218.0f}},
+    {SDL_SCANCODE_9, {922.0f, 138.0f}, {1010.0f, 218.0f}},
+    {SDL_SCANCODE_0, {1020.0f, 138.0f}, {1108.0f, 218.0f}},
+    {SDL_SCANCODE_MINUS, {1118.0f, 138.0f}, {1206.0f, 218.0f}},
+    {SDL_SCANCODE_EQUALS, {1216.0f, 138.0f}, {1304.0f, 218.0f}},
+    {SDL_SCANCODE_BACKSPACE, {1314.0f, 138.0f}, {1500.0f, 218.0f}},
+    {SDL_SCANCODE_TAB, {40.0f, 236.0f}, {177.0f, 316.0f}},
+    {SDL_SCANCODE_Q, {187.0f, 236.0f}, {275.0f, 316.0f}},
+    {SDL_SCANCODE_W, {285.0f, 236.0f}, {373.0f, 316.0f}},
+    {SDL_SCANCODE_E, {383.0f, 236.0f}, {471.0f, 316.0f}},
+    {SDL_SCANCODE_R, {481.0f, 236.0f}, {569.0f, 316.0f}},
+    {SDL_SCANCODE_T, {579.0f, 236.0f}, {667.0f, 316.0f}},
+    {SDL_SCANCODE_Y, {677.0f, 236.0f}, {765.0f, 316.0f}},
+    {SDL_SCANCODE_U, {775.0f, 236.0f}, {863.0f, 316.0f}},
+    {SDL_SCANCODE_I, {873.0f, 236.0f}, {961.0f, 316.0f}},
+    {SDL_SCANCODE_O, {971.0f, 236.0f}, {1059.0f, 316.0f}},
+    {SDL_SCANCODE_P, {1069.0f, 236.0f}, {1157.0f, 316.0f}},
+    {SDL_SCANCODE_LEFTBRACKET, {1167.0f, 236.0f}, {1255.0f, 316.0f}},
+    {SDL_SCANCODE_RIGHTBRACKET, {1265.0f, 236.0f}, {1353.0f, 316.0f}},
+    {SDL_SCANCODE_BACKSLASH, {1363.0f, 236.0f}, {1500.0f, 316.0f}},
+    {SDL_SCANCODE_CAPSLOCK, {40.0f, 334.0f}, {201.5f, 414.0f}},
+    {SDL_SCANCODE_A, {211.5f, 334.0f}, {299.5f, 414.0f}},
+    {SDL_SCANCODE_S, {309.5f, 334.0f}, {397.5f, 414.0f}},
+    {SDL_SCANCODE_D, {407.5f, 334.0f}, {495.5f, 414.0f}},
+    {SDL_SCANCODE_F, {505.5f, 334.0f}, {593.5f, 414.0f}},
+    {SDL_SCANCODE_G, {603.5f, 334.0f}, {691.5f, 414.0f}},
+    {SDL_SCANCODE_H, {701.5f, 334.0f}, {789.5f, 414.0f}},
+    {SDL_SCANCODE_J, {799.5f, 334.0f}, {887.5f, 414.0f}},
+    {SDL_SCANCODE_K, {897.5f, 334.0f}, {985.5f, 414.0f}},
+    {SDL_SCANCODE_L, {995.5f, 334.0f}, {1083.5f, 414.0f}},
+    {SDL_SCANCODE_SEMICOLON, {1093.5f, 334.0f}, {1181.5f, 414.0f}},
+    {SDL_SCANCODE_APOSTROPHE, {1191.5f, 334.0f}, {1279.5f, 414.0f}},
+    {SDL_SCANCODE_RETURN, {1289.5f, 334.0f}, {1500.0f, 414.0f}},
+    {SDL_SCANCODE_LSHIFT, {40.0f, 432.0f}, {250.5f, 512.0f}},
+    {SDL_SCANCODE_Z, {260.5f, 432.0f}, {348.5f, 512.0f}},
+    {SDL_SCANCODE_X, {358.5f, 432.0f}, {446.5f, 512.0f}},
+    {SDL_SCANCODE_C, {456.5f, 432.0f}, {544.5f, 512.0f}},
+    {SDL_SCANCODE_V, {554.5f, 432.0f}, {642.5f, 512.0f}},
+    {SDL_SCANCODE_B, {652.5f, 432.0f}, {740.5f, 512.0f}},
+    {SDL_SCANCODE_N, {750.5f, 432.0f}, {838.5f, 512.0f}},
+    {SDL_SCANCODE_M, {848.5f, 432.0f}, {936.5f, 512.0f}},
+    {SDL_SCANCODE_COMMA, {946.5f, 432.0f}, {1034.5f, 512.0f}},
+    {SDL_SCANCODE_PERIOD, {1044.5f, 432.0f}, {1132.5f, 512.0f}},
+    {SDL_SCANCODE_SLASH, {1142.5f, 432.0f}, {1230.5f, 512.0f}},
+    {SDL_SCANCODE_RSHIFT, {1240.5f, 432.0f}, {1500.0f, 512.0f}},
+    {SDL_SCANCODE_LCTRL, {40.0f, 530.0f}, {152.5f, 610.0f}},
+    {SDL_SCANCODE_LGUI, {162.5f, 530.0f}, {275.0f, 610.0f}},
+    {SDL_SCANCODE_LALT, {285.0f, 530.0f}, {397.5f, 610.0f}},
+    {SDL_SCANCODE_SPACE, {407.5f, 530.0f}, {1010.0f, 610.0f}},
+    {SDL_SCANCODE_RALT, {1020.0f, 530.0f}, {1132.5f, 610.0f}},
+    {SDL_SCANCODE_APPLICATION, {1265.0f, 530.0f}, {1377.5f, 610.0f}},
+    {SDL_SCANCODE_RCTRL, {1387.5f, 530.0f}, {1500.0f, 610.0f}},
+    {SDL_SCANCODE_UP, {1628.0f, 432.0f}, {1716.0f, 512.0f}},
+    {SDL_SCANCODE_LEFT, {1530.0f, 530.0f}, {1618.0f, 610.0f}},
+    {SDL_SCANCODE_DOWN, {1628.0f, 530.0f}, {1716.0f, 610.0f}},
+    {SDL_SCANCODE_RIGHT, {1726.0f, 530.0f}, {1814.0f, 610.0f}},
 }};
 
 struct ControllerTester
@@ -2222,64 +2485,10 @@ std::string SourceName(SDL_Gamepad* gamepad, const InputSource& source)
   }
 }
 
-// Rows that cover several directions name whole controls ("D-pad, Left
-// stick", "Arrow keys") instead of listing every direction.
-std::string SourceGroup(SDL_Gamepad* gamepad, const InputSource& source)
-{
-  if (source.IsKey())
-  {
-    if (source.key == SDL_SCANCODE_UP || source.key == SDL_SCANCODE_DOWN ||
-        source.key == SDL_SCANCODE_LEFT || source.key == SDL_SCANCODE_RIGHT)
-      return Tr("Arrow keys");
-    return SourceName(gamepad, source);
-  }
-  if (source.button >= SDL_GAMEPAD_BUTTON_DPAD_UP && source.button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT)
-    return Tr("D-pad");
-  if (source.button < 0 && source.axis <= SDL_GAMEPAD_AXIS_LEFTY)
-    return Tr("Left stick");
-  if (source.button < 0 && source.axis <= SDL_GAMEPAD_AXIS_RIGHTY)
-    return Tr("Right stick");
-  return SourceName(gamepad, source);
-}
-
 ImU32 HighlightFill()
 {
   return ImGui::GetColorU32(
       ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y, LAUNCHER_ACCENT.z, 0.45f));
-}
-
-void DrawArtHotspot(ImDrawList* draw_list, const ArtHotspot& spot, ImVec2 origin, float zoom,
-                    float scale)
-{
-  const auto to_screen = [&](ImVec2 point)
-  {
-    return ImVec2(origin.x + (point.x - CONTROLLER_ART_MIN.x) * zoom,
-                  origin.y + (point.y - CONTROLLER_ART_MIN.y) * zoom);
-  };
-  const ImU32 fill = HighlightFill();
-  const ImU32 edge = ImGui::GetColorU32(LAUNCHER_ACCENT);
-  const float thickness = 2.5f * scale;
-  if (spot.point_count == 1)
-  {
-    const ImVec2 center = to_screen(spot.points[0]);
-    draw_list->AddCircleFilled(center, spot.radius * zoom, fill);
-    draw_list->AddCircle(center, spot.radius * zoom + thickness, edge, 0, thickness);
-  }
-  else if (spot.point_count == 2)
-  {
-    const float rounding = 4.0f * scale;
-    draw_list->AddRectFilled(to_screen(spot.points[0]), to_screen(spot.points[1]), fill, rounding);
-    draw_list->AddRect(to_screen(spot.points[0]), to_screen(spot.points[1]), edge, rounding, 0,
-                       thickness);
-  }
-  else
-  {
-    std::array<ImVec2, 6> screen{};
-    for (int i = 0; i < spot.point_count; ++i)
-      screen[static_cast<std::size_t>(i)] = to_screen(spot.points[static_cast<std::size_t>(i)]);
-    draw_list->AddConvexPolyFilled(screen.data(), spot.point_count, fill);
-    draw_list->AddPolyline(screen.data(), spot.point_count, edge, ImDrawFlags_Closed, thickness);
-  }
 }
 
 // A small filled triangle pointing up (1), down (2), left (3) or right (4).
@@ -2310,54 +2519,377 @@ void DrawArrowGlyph(ImDrawList* draw_list, ImVec2 center, float half, int direct
   }
 }
 
-// The controller drawing, scaled to `width`, with the pressed inputs lit.
-void DrawControllerArt(const ControllerTester& tester, const LauncherImage& art, float width,
-                       float scale)
+// ---- Controls page: changing the buttons -----------------------------------
+// CHANGE on a row waits for the next button or trigger of the gamepad (or the
+// next key, on the Keyboard sub-page) and writes it to the profile in place
+// of the row's (launcher_controls.hpp). The drawings light up what is held.
+
+// A gamepad input as the profile names it (Dolphin's SDL backend): the face
+// buttons by their XInput names, as the generated profile writes them.
+std::string DolphinPadTerm(const InputSource& source)
 {
-  const float zoom = width / (CONTROLLER_ART_MAX.x - CONTROLLER_ART_MIN.x);
-  const ImVec2 size(width, (CONTROLLER_ART_MAX.y - CONTROLLER_ART_MIN.y) * zoom);
-  const ImVec2 origin = ImGui::GetCursorScreenPos();
-  ImDrawList* draw_list = ImGui::GetWindowDrawList();
-  draw_list->AddImage(
-      ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(art.texture))),
-      origin, ImVec2(origin.x + size.x, origin.y + size.y),
-      ImVec2(CONTROLLER_ART_MIN.x / CONTROLLER_ART_CANVAS,
-             CONTROLLER_ART_MIN.y / CONTROLLER_ART_CANVAS),
-      ImVec2(CONTROLLER_ART_MAX.x / CONTROLLER_ART_CANVAS,
-             CONTROLLER_ART_MAX.y / CONTROLLER_ART_CANVAS));
-  for (const ArtHotspot& spot : CONTROLLER_ART_HOTSPOTS)
+  constexpr std::array<std::string_view, 4> face = {"Button A", "Button B", "Button X",
+                                                    "Button Y"};
+  if (source.button >= 0 && static_cast<std::size_t>(source.button) < face.size())
+    return std::string(face[static_cast<std::size_t>(source.button)]);
+  if (source.button >= 0 &&
+      static_cast<std::size_t>(source.button) < DOLPHIN_SDL_BUTTON_NAMES.size())
+    return std::string(DOLPHIN_SDL_BUTTON_NAMES[static_cast<std::size_t>(source.button)]);
+  if (source.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER)
+    return "Trigger L";
+  if (source.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+    return "Trigger R";
+  // A stick's direction: "Left X+", "Right Y-"... Dolphin's "Y+" is up,
+  // which SDL reports as a negative value (ParseDolphinPadInput).
+  if (source.axis >= SDL_GAMEPAD_AXIS_LEFTX && source.axis <= SDL_GAMEPAD_AXIS_RIGHTY)
   {
-    if (IsInputDown(tester, spot.input))
-      DrawArtHotspot(draw_list, spot, origin, zoom, scale);
+    constexpr std::array<std::string_view, 4> axes = {"Left X", "Left Y", "Right X", "Right Y"};
+    const bool vertical = source.axis % 2 == 1;
+    const bool plus = vertical ? source.direction < 0 : source.direction > 0;
+    return std::string(axes[static_cast<std::size_t>(source.axis)]) + (plus ? '+' : '-');
   }
-  ImGui::Dummy(size);
+  return {};
 }
 
-// The keyboard drawing, `width` wide and centred. Every key the profile uses
-// is outlined and labelled with what it presses, and lights up while held.
-void DrawKeyboardArt(const ControllerTester& tester, const LauncherImage& art, float width,
-                     ImFont* bold, float scale)
+// The wait after CHANGE. What is held as it starts must be let go and
+// pressed again to count, so the button or key that chose CHANGE isn't taken.
+struct InputCapture
 {
-  const float available = ImGui::GetContentRegionAvail().x;
-  width = std::floor(std::min(width, available));
-  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::floor((available - width) * 0.5f));
-  const float zoom = width / KEYBOARD_ART_SIZE.x;
-  const ImVec2 size(width, KEYBOARD_ART_SIZE.y * zoom);
-  const ImVec2 origin = ImGui::GetCursorScreenPos();
-  ImDrawList* draw_list = ImGui::GetWindowDrawList();
-  draw_list->AddImage(
-      ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(art.texture))),
-      origin, ImVec2(origin.x + size.x, origin.y + size.y));
-  const auto to_screen = [&](ImVec2 point)
-  { return ImVec2(origin.x + point.x * zoom, origin.y + point.y * zoom); };
+  bool active = false;
+  bool keyboard = false;  // a key, instead of a gamepad button
+  std::size_t row = 0;    // in REMAP_ROWS
+  double started = 0.0;
+  std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> buttons{};
+  std::array<bool, 2> triggers{};
+  std::array<bool, 8> sticks{};  // the two sticks' axes (SDL's order), each way: - then +
+  std::vector<bool> keys;
+  std::string refused;  // a key pressed that has no name in the profile
+};
+constexpr double CAPTURE_SECONDS = 8.0;
+constexpr Sint16 TRIGGER_PRESSED = 16384;
+// A stick counts as pushed one way past this (a bit more than half), so
+// that its rest, or a worn stick, isn't taken.
+constexpr Sint16 STICK_PUSHED = 20000;
 
+// Whether the stick axis `axis` (SDL_GAMEPAD_AXIS_LEFTX to RIGHTY) is pushed
+// the `direction` way (+1 or -1).
+bool StickPushed(SDL_Gamepad* gamepad, int axis, int direction)
+{
+  if (!gamepad)
+    return false;
+  const int value = SDL_GetGamepadAxis(gamepad, static_cast<SDL_GamepadAxis>(axis));
+  return direction > 0 ? value > STICK_PUSHED : value < -STICK_PUSHED;
+}
+
+void ReadCaptureInputs(InputCapture& capture, SDL_Gamepad* gamepad)
+{
+  for (std::size_t b = 0; b < capture.buttons.size(); ++b)
+    capture.buttons[b] =
+        gamepad && SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(b));
+  capture.triggers[0] =
+      gamepad && SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_PRESSED;
+  capture.triggers[1] =
+      gamepad && SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_PRESSED;
+  for (int axis = SDL_GAMEPAD_AXIS_LEFTX; axis <= SDL_GAMEPAD_AXIS_RIGHTY; ++axis)
+  {
+    capture.sticks[static_cast<std::size_t>(axis) * 2] = StickPushed(gamepad, axis, -1);
+    capture.sticks[static_cast<std::size_t>(axis) * 2 + 1] = StickPushed(gamepad, axis, 1);
+  }
+  int count = 0;
+  const bool* keys = SDL_GetKeyboardState(&count);
+  capture.keys.assign(keys ? keys : nullptr, keys ? keys + count : nullptr);
+}
+
+void StartCapture(InputCapture& capture, std::size_t row, bool keyboard, SDL_Gamepad* gamepad,
+                  double now)
+{
+  capture.active = true;
+  capture.keyboard = keyboard;
+  capture.row = row;
+  capture.started = now;
+  capture.refused.clear();
+  ReadCaptureInputs(capture, gamepad);
+}
+
+enum class CaptureEvent
+{
+  Waiting,
+  Cancelled,
+  Pressed,
+};
+
+// One frame of the wait: Escape, or the time running out, cancels it (and,
+// while it waits for a key, the gamepad's B); the first gamepad button,
+// trigger or stick direction (or key) pressed ends it, as the profile's
+// `input` and the tester's `source`.
+CaptureEvent PollCapture(InputCapture& capture, SDL_Gamepad* gamepad,
+                         std::string_view keyboard_device, double now,
+                         moderngekko::frontend::controls::BindingTerm* input,
+                         InputSource* source)
+{
+  int count = 0;
+  const bool* keys = SDL_GetKeyboardState(&count);
+  const auto key_pressed = [&](int key) {
+    const bool was = static_cast<std::size_t>(key) < capture.keys.size() &&
+                     capture.keys[static_cast<std::size_t>(key)];
+    return keys && key < count && keys[key] && !was;
+  };
+  const bool pad_back = capture.keyboard && gamepad &&
+                        SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_EAST) &&
+                        !capture.buttons[SDL_GAMEPAD_BUTTON_EAST];
+  CaptureEvent event = CaptureEvent::Waiting;
+  if (key_pressed(SDL_SCANCODE_ESCAPE) || pad_back || now - capture.started > CAPTURE_SECONDS)
+  {
+    event = CaptureEvent::Cancelled;
+  }
+  else if (capture.keyboard)
+  {
+    for (int key = SDL_SCANCODE_A; key < count && event == CaptureEvent::Waiting; ++key)
+    {
+      if (!key_pressed(key))
+        continue;
+      const std::string name = DolphinKeyTerm(static_cast<SDL_Scancode>(key));
+      if (name.empty())
+      {
+        capture.refused = SDL_GetScancodeName(static_cast<SDL_Scancode>(key));
+        continue;
+      }
+      *input = {std::string(keyboard_device), name};
+      *source = InputSource{.key = key};
+      event = CaptureEvent::Pressed;
+    }
+  }
+  else if (gamepad)
+  {
+    for (std::size_t b = 0; b < capture.buttons.size() && event == CaptureEvent::Waiting; ++b)
+    {
+      if (!SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(b)) ||
+          capture.buttons[b])
+        continue;
+      *source = InputSource{.button = static_cast<int>(b)};
+      *input = {"", DolphinPadTerm(*source)};
+      event = input->name.empty() ? CaptureEvent::Waiting : CaptureEvent::Pressed;
+    }
+    constexpr std::array<SDL_GamepadAxis, 2> triggers = {SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+                                                         SDL_GAMEPAD_AXIS_RIGHT_TRIGGER};
+    for (std::size_t t = 0; t < triggers.size() && event == CaptureEvent::Waiting; ++t)
+    {
+      if (SDL_GetGamepadAxis(gamepad, triggers[t]) <= TRIGGER_PRESSED || capture.triggers[t])
+        continue;
+      *source = InputSource{.axis = triggers[t]};
+      *input = {"", DolphinPadTerm(*source)};
+      event = CaptureEvent::Pressed;
+    }
+    for (int axis = SDL_GAMEPAD_AXIS_LEFTX;
+         axis <= SDL_GAMEPAD_AXIS_RIGHTY && event == CaptureEvent::Waiting; ++axis)
+    {
+      for (const int direction : {-1, 1})
+      {
+        const std::size_t slot = static_cast<std::size_t>(axis) * 2 + (direction > 0 ? 1 : 0);
+        if (event != CaptureEvent::Waiting || capture.sticks[slot] ||
+            !StickPushed(gamepad, axis, direction))
+          continue;
+        *source = InputSource{.axis = axis, .direction = direction};
+        *input = {"", DolphinPadTerm(*source)};
+        event = CaptureEvent::Pressed;
+      }
+    }
+  }
+  ReadCaptureInputs(capture, gamepad);
+  if (event != CaptureEvent::Waiting)
+    capture.active = false;
+  return event;
+}
+
+// The gamepad drawing for a pad: PlayStation's layout for theirs, Xbox's for
+// the others.
+bool UsesPlayStationArt(SDL_Gamepad* gamepad)
+{
+  return gamepad && PadStyleOf(SDL_GetGamepadType(gamepad)) == PadStyle::PlayStation;
+}
+
+bool IsSpotDown(SDL_Gamepad* gamepad, const PadArtSpot& spot)
+{
+  if (!gamepad)
+    return false;
+  if (spot.axis >= 0)
+    return SDL_GetGamepadAxis(gamepad, static_cast<SDL_GamepadAxis>(spot.axis)) >
+           TRIGGER_PRESSED;
+  if (SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(spot.button)))
+    return true;
+  // A stick lights up while it is pushed too.
+  const auto pushed = [&](SDL_GamepadAxis x_axis, SDL_GamepadAxis y_axis) {
+    const float x = static_cast<float>(SDL_GetGamepadAxis(gamepad, x_axis)) / 32767.0f;
+    const float y = static_cast<float>(SDL_GetGamepadAxis(gamepad, y_axis)) / 32767.0f;
+    return x * x + y * y > 0.25f;
+  };
+  if (spot.button == SDL_GAMEPAD_BUTTON_LEFT_STICK)
+    return pushed(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY);
+  if (spot.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK)
+    return pushed(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY);
+  return false;
+}
+
+bool SpotIsSource(const PadArtSpot& spot, const InputSource& source)
+{
+  if (source.IsKey())
+    return false;
+  if (source.button >= 0)
+    return source.button == spot.button;
+  if (spot.axis >= 0)
+    return source.axis == spot.axis;
+  if (source.axis == SDL_GAMEPAD_AXIS_LEFTX || source.axis == SDL_GAMEPAD_AXIS_LEFTY)
+    return spot.button == SDL_GAMEPAD_BUTTON_LEFT_STICK;
+  if (source.axis == SDL_GAMEPAD_AXIS_RIGHTX || source.axis == SDL_GAMEPAD_AXIS_RIGHTY)
+    return spot.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK;
+  return false;
+}
+
+// A spot of a drawing: lit while held, outlined when it is the row's.
+void DrawArtMark(ImDrawList* list, ImVec2 min, ImVec2 max, float radius, bool down, bool marked,
+                 float scale)
+{
+  (void)marked;  // marked or held: the same mark, lighter when only marked
   const ImU32 edge = ImGui::GetColorU32(LAUNCHER_ACCENT);
-  const ImU32 quiet_edge =
-      ImGui::GetColorU32(ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y, LAUNCHER_ACCENT.z, 0.55f));
-  const ImU32 label_background = IM_COL32(0, 0, 0, 190);
-  const float rounding = 3.0f * scale;
-  ImGui::PushFont(bold, ImGui::GetStyle().FontSizeBase * 0.68f);
-  const float label_height = ImGui::GetFontSize();
+  const ImU32 fill =
+      down ? HighlightFill()
+           : ImGui::GetColorU32(
+                 ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y, LAUNCHER_ACCENT.z, 0.16f));
+  const float thickness = (down ? 3.0f : 2.0f) * scale;
+  if (radius > 0.0f)
+  {
+    list->AddCircleFilled(min, radius, fill);
+    list->AddCircle(min, radius + thickness * 0.5f, edge, 0, thickness);
+  }
+  else
+  {
+    const float rounding = std::min(max.y - min.y, max.x - min.x) * 0.3f;
+    list->AddRectFilled(min, max, fill, rounding);
+    list->AddRect(min, max, edge, rounding, 0, thickness);
+  }
+}
+
+// Where a stick of a gamepad drawing is pushed now, in the drawing's units
+// (its cap moves up to 18 of them, as far as the real stick goes).
+ImVec2 StickOffset(SDL_Gamepad* gamepad, int button)
+{
+  if (!gamepad || (button != SDL_GAMEPAD_BUTTON_LEFT_STICK &&
+                   button != SDL_GAMEPAD_BUTTON_RIGHT_STICK))
+    return ImVec2(0.0f, 0.0f);
+  const bool left = button == SDL_GAMEPAD_BUTTON_LEFT_STICK;
+  float x = static_cast<float>(
+                SDL_GetGamepadAxis(gamepad, left ? SDL_GAMEPAD_AXIS_LEFTX : SDL_GAMEPAD_AXIS_RIGHTX)) /
+            32767.0f;
+  float y = static_cast<float>(
+                SDL_GetGamepadAxis(gamepad, left ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHTY)) /
+            32767.0f;
+  const float length = std::sqrt(x * x + y * y);
+  if (length < 0.12f)
+    return ImVec2(0.0f, 0.0f);  // resting: a worn stick never sits at 0
+  if (length > 1.0f)
+  {
+    x /= length;
+    y /= length;
+  }
+  return ImVec2(x * 18.0f, y * 18.0f);
+}
+
+// A stick's cap drawn again, `offset` from its place, over the well it sits
+// in: the drawing's own colours (art59's make_art.py), its light from the
+// upper left.
+void DrawMovedStick(ImDrawList* list, ImVec2 centre, ImVec2 offset, float zoom, bool playstation)
+{
+  const ImVec4 well = playstation ? ImVec4(0.067f, 0.078f, 0.090f, 1.0f)
+                                  : ImVec4(0.588f, 0.631f, 0.655f, 1.0f);
+  const ImVec4 part = playstation ? ImVec4(0.063f, 0.075f, 0.086f, 1.0f)
+                                  : ImVec4(0.557f, 0.604f, 0.627f, 1.0f);
+  const ImVec4 cap = playstation ? ImVec4(0.173f, 0.196f, 0.220f, 1.0f)
+                                 : ImVec4(0.357f, 0.400f, 0.424f, 1.0f);
+  list->AddCircleFilled(centre, 49.0f * zoom, ImGui::ColorConvertFloat4ToU32(well), 40);
+  const ImVec2 at(centre.x + offset.x * zoom, centre.y + offset.y * zoom);
+  constexpr int RINGS = 6;
+  for (int k = 0; k < RINGS; ++k)
+  {
+    const float t = static_cast<float>(k) / static_cast<float>(RINGS - 1);
+    const ImVec4 colour(part.x + (cap.x - part.x) * t, part.y + (cap.y - part.y) * t,
+                        part.z + (cap.z - part.z) * t, 1.0f);
+    list->AddCircleFilled(ImVec2(at.x - 5.0f * t * zoom, at.y - 4.0f * t * zoom),
+                          47.0f * (1.0f - 0.55f * t) * zoom, ImGui::ColorConvertFloat4ToU32(colour),
+                          40);
+  }
+  list->AddCircle(at, 47.0f * zoom, IM_COL32(0, 0, 0, 90), 40, 3.0f * zoom);
+  list->AddCircle(at, 33.0f * zoom, IM_COL32(255, 255, 255, 20), 40, 6.0f * zoom);
+}
+
+// The gamepad drawing with its top left corner at `origin`, `width` wide: the
+// sticks pushed where the real ones are, the buttons held now lit, the ones
+// behind input `marked` (the row pointed at) outlined.
+void DrawPadArt(const ControllerTester& tester, const LauncherImage& art, bool playstation,
+                ImVec2 origin, float width, std::optional<std::size_t> marked, float scale)
+{
+  const float zoom = width / PAD_ART_SIZE.x;
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  list->AddImage(
+      ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(art.texture))),
+      origin, ImVec2(origin.x + PAD_ART_SIZE.x * zoom, origin.y + PAD_ART_SIZE.y * zoom));
+  const auto to_screen = [&](ImVec2 point) {
+    return ImVec2(origin.x + point.x * zoom, origin.y + point.y * zoom);
+  };
+  for (const PadArtSpot& spot : playstation ? PLAYSTATION_SPOTS : XBOX_SPOTS)
+  {
+    const ImVec2 offset = StickOffset(tester.gamepad, spot.button);
+    ImVec2 min = spot.min;
+    ImVec2 max = spot.max;
+    if (offset.x != 0.0f || offset.y != 0.0f)
+    {
+      DrawMovedStick(list, to_screen(spot.min), offset, zoom, playstation);
+      min = ImVec2(min.x + offset.x, min.y + offset.y);
+    }
+    bool down = IsSpotDown(tester.gamepad, spot);
+    bool is_marked = false;
+    if (marked)
+    {
+      for (const InputSource& source : tester.bindings[*marked].sources)
+        is_marked = is_marked || SpotIsSource(spot, source);
+    }
+    // A stick only pushed (not pressed in) is outlined, so its cap shows.
+    if ((offset.x != 0.0f || offset.y != 0.0f) &&
+        !SDL_GetGamepadButton(tester.gamepad, static_cast<SDL_GamepadButton>(spot.button)))
+    {
+      is_marked = is_marked || down;
+      down = false;
+    }
+    if (down || is_marked)
+      DrawArtMark(list, to_screen(min), to_screen(max), spot.radius * zoom, down, is_marked,
+                  scale);
+  }
+}
+
+// The keyboard drawing with its top left corner at `origin`, `width` wide:
+// the keys held now lit, and on every key the profile uses, what it presses
+// (outlined for input `marked`, the row pointed at).
+void DrawKeyboardArt(const ControllerTester& tester, const LauncherImage& art, ImVec2 origin,
+                     float width, std::optional<std::size_t> marked, ImFont* bold, float scale)
+{
+  const float zoom = width / KEYBOARD_ART_SIZE.x;
+  ImDrawList* list = ImGui::GetWindowDrawList();
+  list->AddImage(
+      ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(art.texture))),
+      origin,
+      ImVec2(origin.x + KEYBOARD_ART_SIZE.x * zoom, origin.y + KEYBOARD_ART_SIZE.y * zoom));
+  const auto to_screen = [&](ImVec2 point) {
+    return ImVec2(origin.x + point.x * zoom, origin.y + point.y * zoom);
+  };
+  int key_count = 0;
+  const bool* keys = SDL_GetKeyboardState(&key_count);
+  for (const KeyboardArtKey& key : KEYBOARD_ART_KEYS)
+  {
+    if (keys && key.key < key_count && keys[key.key])
+      DrawArtMark(list, to_screen(key.min), to_screen(key.max), 0.0f, true, false, scale);
+  }
+  const ImU32 accent = ImGui::GetColorU32(LAUNCHER_ACCENT);
+  const ImU32 label_background = IM_COL32(8, 16, 10, 215);
+  const float size = std::max(9.0f * scale, ImGui::GetFontSize() * 0.6f);
   std::vector<std::pair<int, std::size_t>> drawn;  // L and L-Analog share a key
   for (std::size_t input = 0; input < INPUT_COUNT; ++input)
   {
@@ -2366,302 +2898,163 @@ void DrawKeyboardArt(const ControllerTester& tester, const LauncherImage& art, f
       if (!source.IsKey() ||
           std::ranges::find(drawn, std::pair{source.key, input}) != drawn.end())
         continue;
-      const auto spot = std::ranges::find(KEYBOARD_ART_KEYS, static_cast<SDL_Scancode>(source.key),
+      const auto spot = std::ranges::find(KEYBOARD_ART_KEYS,
+                                          static_cast<SDL_Scancode>(source.key),
                                           &KeyboardArtKey::key);
       if (spot == KEYBOARD_ART_KEYS.end())
         continue;
       drawn.emplace_back(source.key, input);
       const ImVec2 min = to_screen(spot->min);
       const ImVec2 max = to_screen(spot->max);
-      const bool down = IsSourceDown(tester.gamepad, source);
-      if (down)
-      {
-        draw_list->AddRectFilled(min, max, HighlightFill(), rounding);
-        draw_list->AddRect(min, max, edge, rounding, 0, 2.5f * scale);
-      }
-      else
-      {
-        draw_list->AddRect(min, max, quiet_edge, rounding, 0, 1.5f * scale);
-      }
-      const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
-      const ImU32 label_color = down ? edge : IM_COL32_WHITE;
+      const bool is_marked = marked && *marked == input;
+      const float rounding = 3.0f * scale;
+      list->AddRect(min, max,
+                    is_marked ? accent
+                              : ImGui::GetColorU32(ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y,
+                                                          LAUNCHER_ACCENT.z, 0.55f)),
+                    rounding, 0, (is_marked ? 2.5f : 1.3f) * scale);
+      const ImVec2 centre((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
       if (INPUT_KEY_ARROWS[input] != 0)
       {
-        const float half = label_height * 0.5f;
-        draw_list->AddRectFilled({center.x - half - 2.0f * scale, center.y - half - 2.0f * scale},
-                                 {center.x + half + 2.0f * scale, center.y + half + 2.0f * scale},
-                                 label_background, rounding);
-        DrawArrowGlyph(draw_list, center, half * 0.7f, INPUT_KEY_ARROWS[input], label_color);
-      }
-      else
-      {
-        const char* label = INPUT_KEY_LABELS[input];
-        const ImVec2 text = ImGui::CalcTextSize(label);
-        const ImVec2 padding(4.0f * scale, 1.0f * scale);
-        draw_list->AddRectFilled(
-            {center.x - text.x * 0.5f - padding.x, center.y - text.y * 0.5f - padding.y},
-            {center.x + text.x * 0.5f + padding.x, center.y + text.y * 0.5f + padding.y},
-            label_background, rounding);
-        draw_list->AddText({center.x - text.x * 0.5f, center.y - text.y * 0.5f}, label_color,
-                           label);
-      }
-    }
-  }
-  ImGui::PopFont();
-  ImGui::Dummy(size);
-}
-
-// What one row of the list says: the pad inputs or keys behind that button
-// of the emulated controller, or why there are none.
-std::string LegendRowText(const ControllerTester& tester, const LegendRow& row, bool keys)
-{
-  bool custom = false;
-  std::vector<std::string> names;
-  for (std::size_t input = row.first; input <= row.last; ++input)
-  {
-    custom = custom || tester.bindings[input].custom;
-    for (const InputSource& source : tester.bindings[input].sources)
-    {
-      if (source.IsKey() != keys)
+        const float half = size * 0.5f;
+        list->AddRectFilled(ImVec2(centre.x - half - 2.0f * scale, centre.y - half - 2.0f * scale),
+                            ImVec2(centre.x + half + 2.0f * scale, centre.y + half + 2.0f * scale),
+                            label_background, rounding);
+        DrawArrowGlyph(list, centre, half * 0.7f, INPUT_KEY_ARROWS[input],
+                       is_marked             ? accent
+                       : IsCStickInput(input) ? C_STICK_YELLOW
+                                              : IM_COL32_WHITE);
         continue;
-      std::string name = row.first == row.last ? SourceName(tester.gamepad, source) :
-                                                 SourceGroup(tester.gamepad, source);
-      if (std::ranges::find(names, name) == names.end())
-        names.push_back(std::move(name));
+      }
+      const char* label = INPUT_KEY_LABELS[input];
+      const ImVec2 text = bold->CalcTextSizeA(size, FLT_MAX, 0.0f, label);
+      const ImVec2 padding(3.0f * scale, 1.0f * scale);
+      list->AddRectFilled(
+          ImVec2(centre.x - text.x * 0.5f - padding.x, centre.y - text.y * 0.5f - padding.y),
+          ImVec2(centre.x + text.x * 0.5f + padding.x, centre.y + text.y * 0.5f + padding.y),
+          label_background, rounding);
+      list->AddText(bold, size,
+                    ImVec2(std::floor(centre.x - text.x * 0.5f), std::floor(centre.y - text.y * 0.5f)),
+                    is_marked ? accent : IM_COL32_WHITE, label);
     }
   }
-  if (custom)
-    return Tr("edited by hand");
-  std::string text;
-  for (const std::string& name : names)
-    text += (text.empty() ? "" : ", ") + name;
-  return text.empty() ? std::string(Tr("not set")) : text;
 }
 
-// The width of the list's first column: the emulated controller's buttons.
-float LegendLabelWidth(ImFont* bold)
+// A small picture of an input, `height` tall with its top left corner at
+// `at`: a key cap, a face button or shoulder as this pad shows it, or
+// another button or trigger by its short name. Returns its width.
+float DrawSourceCap(ImDrawList* list, ImFont* bold, ImVec2 at, float height, PadStyle style,
+                    const InputSource& source)
 {
-  ImGui::PushFont(bold, 0.0f);
-  float label_width = 0.0f;
-  for (const LegendRow& row : LEGEND_ROWS)
-    label_width = std::max(label_width, ImGui::CalcTextSize(Tr(row.label)).x);
-  ImGui::PopFont();
-  label_width = std::max(label_width, ImGui::CalcTextSize(PROFILE_LEGEND_TITLE).x);
-  return label_width + ImGui::GetStyle().ItemSpacing.x * 2.0f;
-}
-
-// How wide rows first to first + count - 1 of the list are without wrapping.
-float LegendNaturalWidth(const ControllerTester& tester, bool keys, ImFont* bold,
-                         std::size_t first, std::size_t count)
-{
-  float text_width = ImGui::CalcTextSize(keys ? Tr("Key") : Tr("Your controller")).x;
-  const std::size_t begin = std::min(first, LEGEND_ROWS.size());
-  const std::size_t end = std::min(LEGEND_ROWS.size(), begin + count);
-  for (std::size_t row_index = begin; row_index < end; ++row_index)
-    text_width = std::max(text_width,
-                          ImGui::CalcTextSize(LegendRowText(tester, LEGEND_ROWS[row_index], keys)
-                                                  .c_str())
-                              .x);
-  return LegendLabelWidth(bold) + text_width;
-}
-
-// The rows beside the controller drawing (or alone, without one): each
-// button of the emulated controller and the pad inputs or keys behind it.
-// Rows first to first + count - 1 of LEGEND_ROWS, so the list can be split in
-// two columns; the names wrap at `width` (0: at the panel's edge).
-void DrawInputLegend(const ControllerTester& tester, bool keys, ImFont* bold,
-                     std::size_t first = 0, std::size_t count = LEGEND_ROWS.size(),
-                     float width = 0.0f)
-{
-  const ImGuiStyle& style = ImGui::GetStyle();
-  const float wrap_x = width > 0.0f ? ImGui::GetCursorPosX() + width : 0.0f;
-  ImGui::BeginGroup();
-  const float label_width = LegendLabelWidth(bold);
-  // Rows sit close together so the list is about as tall as the artwork.
-  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, 0.0f));
-  // Inside a group, SameLine() offsets count from the group's left edge.
-  ImGui::TextDisabled("%s", PROFILE_LEGEND_TITLE);
-  ImGui::SameLine(label_width);
-  ImGui::TextDisabled("%s", keys ? Tr("Key") : Tr("Your controller"));
-  const std::size_t begin = std::min(first, LEGEND_ROWS.size());
-  const std::size_t end = std::min(LEGEND_ROWS.size(), begin + count);
-  for (std::size_t row_index = begin; row_index < end; ++row_index)
-  {
-    const LegendRow& row = LEGEND_ROWS[row_index];
-    bool down = false;
-    for (std::size_t input = row.first; input <= row.last; ++input)
-      down = down || IsInputDown(tester, input);
-    const std::string text = LegendRowText(tester, row, keys);
-    ImGui::PushFont(bold, 0.0f);
-    if (down)
-      ImGui::TextColored(LAUNCHER_ACCENT, "%s", Tr(row.label));
-    else
-      ImGui::TextUnformatted(Tr(row.label));
-    ImGui::PopFont();
-    ImGui::SameLine(label_width);
-    ImGui::PushTextWrapPos(wrap_x);
-    if (down)
-      ImGui::TextWrapped("%s", text.c_str());
-    else
-      ImGui::TextDisabled("%s", text.c_str());
-    ImGui::PopTextWrapPos();
-  }
-}
-
-void EndInputLegend()
-{
-  ImGui::PopStyleVar();
-  ImGui::EndGroup();
-}
-
-// A quiet tab: the current one in the accent colour.
-bool DrawTesterTab(const char* label, bool selected)
-{
-  const ImGuiStyle& style = ImGui::GetStyle();
-  ImGui::PushStyleColor(ImGuiCol_Button,
-                        selected ? ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y,
-                                          LAUNCHER_ACCENT.z, 0.16f) :
-                                   ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.06f));
-  ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
-  ImGui::PushStyleColor(ImGuiCol_Text,
-                        selected ? LAUNCHER_ACCENT : style.Colors[ImGuiCol_TextDisabled]);
-  const bool clicked = ImGui::SmallButton(label);
-  ImGui::PopStyleColor(4);
-  return clicked;
-}
-
-// Where the Controls page's tester writes its hint: at the right end of the
-// BUTTON MAPPING heading's line, in screen coordinates.
-struct TesterHintLine
-{
-  float top = 0.0f;
-  float heading_end = 0.0f;  // where the heading's text ends
-  float right = 0.0f;        // where the line ends
-};
-
-// The tester under the profile line of the Controls page. It starts on that
-// line, with the Controller / Keyboard tabs at its right end when the profile
-// has both, then shows the matching drawing (or its list of inputs), with how
-// to use it on hint_line while the page tests the controller (testing). The
-// drawing is as tall as the room left above page_bottom (the bottom of the
-// page, in screen coordinates) allows, so the page doesn't scroll.
-void DrawControllerTester(ControllerTester& tester, const LauncherImage& controller_art,
-                          const LauncherImage& keyboard_art, ImFont* bold, float scale,
-                          float page_bottom, const TesterHintLine& hint_line, bool testing)
-{
-  const ImGuiStyle& style = ImGui::GetStyle();
-  if (tester.has_pad_sources && tester.has_key_sources)
-  {
-    const float tabs_width = ImGui::CalcTextSize(Tr("Controller")).x +
-                             ImGui::CalcTextSize(Tr("Keyboard")).x +
-                             style.FramePadding.x * 4.0f + style.ItemSpacing.x;
-    ImGui::SameLine();
-    // On a line of their own when the profile line leaves no room (a
-    // language with longer words).
-    if (ImGui::GetContentRegionAvail().x < tabs_width)
-      ImGui::NewLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                         std::max(0.0f, ImGui::GetContentRegionAvail().x - tabs_width));
-    if (DrawTesterTab(Tr("Controller"), !tester.show_keyboard))
-      tester.show_keyboard = false;
-    ImGui::SameLine();
-    if (DrawTesterTab(Tr("Keyboard"), tester.show_keyboard))
-      tester.show_keyboard = true;
-  }
-  ImGui::Spacing();
-  // The height down to the bottom of the page, less the gap under the
-  // drawing, the panel's padding and the gap after the panel. Never smaller
-  // than a drawing that can still be read.
-  const float art_height =
-      std::max(110.0f * scale, page_bottom - ImGui::GetCursorScreenPos().y -
-                                   style.WindowPadding.y * 0.75f - style.ItemSpacing.y * 2.0f);
-  const float available = ImGui::GetContentRegionAvail().x;
-
-  // How to use the tester, or why it can't light anything up, at the right
-  // end of the heading's line ("..." cuts it if the line is too short).
-  const auto draw_hint = [&](const std::string& text, ImVec4 color)
-  {
-    if (!testing)
-      return;
-    const float room = hint_line.right - hint_line.heading_end - style.ItemSpacing.x * 2.0f;
-    const std::string shown = FitTextToWidth(ImGui::GetFont(), ImGui::GetFontSize(), text, room);
-    const float width = ImGui::CalcTextSize(shown.c_str()).x;
-    ImGui::GetWindowDrawList()->AddText(ImVec2(hint_line.right - width, hint_line.top),
-                                        ImGui::GetColorU32(color), shown.c_str());
+  // Arrows: 1 up, 2 down, 3 left, 4 right (DrawArrowGlyph).
+  const auto key_arrow = [](int key) {
+    return key == SDL_SCANCODE_UP     ? 1
+           : key == SDL_SCANCODE_DOWN ? 2
+           : key == SDL_SCANCODE_LEFT ? 3
+           : key == SDL_SCANCODE_RIGHT ? 4
+                                       : 0;
   };
-
-  if (tester.show_keyboard)
+  const auto pad_arrow = [](int button) {
+    return button == SDL_GAMEPAD_BUTTON_DPAD_UP     ? 1
+           : button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? 2
+           : button == SDL_GAMEPAD_BUTTON_DPAD_LEFT ? 3
+           : button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ? 4
+                                                     : 0;
+  };
+  const auto arrow_cap = [&](int arrow, bool key) {
+    const float width = key ? DrawKeyCap(list, bold, at, height, " ")
+                            : DrawPadLabel(list, bold, at, height, " ");
+    DrawArrowGlyph(list, ImVec2(at.x + width * 0.5f, at.y + height * 0.5f), height * 0.22f,
+                   arrow, IM_COL32_WHITE);
+    return width;
+  };
+  if (source.IsKey())
   {
-    draw_hint(Tr("Press keys to test them."), LAUNCHER_ACCENT);
-    if (keyboard_art.texture)
-    {
-      DrawKeyboardArt(tester, keyboard_art,
-                      std::min(available * 0.9f, art_height * KEYBOARD_ART_SIZE.x /
-                                                      KEYBOARD_ART_SIZE.y),
-                      bold, scale);
-    }
+    if (const int arrow = key_arrow(source.key); arrow != 0)
+      return arrow_cap(arrow, true);
+    return DrawKeyCap(list, bold, at, height,
+                      SDL_GetScancodeName(static_cast<SDL_Scancode>(source.key)));
+  }
+  if (source.button >= 0 && source.button <= SDL_GAMEPAD_BUTTON_NORTH)
+    return DrawPadButton(list, bold, at, height, style, static_cast<PadButton>(source.button));
+  if (source.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)
+    return DrawPadButton(list, bold, at, height, style, PadButton::LeftShoulder);
+  if (source.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)
+    return DrawPadButton(list, bold, at, height, style, PadButton::RightShoulder);
+  if (const int arrow = pad_arrow(source.button); arrow != 0)
+    return arrow_cap(arrow, false);
+  const bool playstation = style == PadStyle::PlayStation;
+  const bool nintendo = style == PadStyle::Nintendo;
+  std::string label;
+  switch (source.button)
+  {
+  case SDL_GAMEPAD_BUTTON_START:
+    label = playstation ? "OPTIONS" : nintendo ? "+" : "START";
+    break;
+  case SDL_GAMEPAD_BUTTON_BACK:
+    label = playstation ? "SHARE" : nintendo ? "\xE2\x88\x92" : "BACK";
+    break;
+  case SDL_GAMEPAD_BUTTON_GUIDE:
+    label = playstation ? "PS" : "HOME";
+    break;
+  case SDL_GAMEPAD_BUTTON_LEFT_STICK:
+    label = playstation ? "L3" : "LS";
+    break;
+  case SDL_GAMEPAD_BUTTON_RIGHT_STICK:
+    label = playstation ? "R3" : "RS";
+    break;
+  case -1:
+    if (source.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER)
+      label = playstation ? "L2" : nintendo ? "ZL" : "LT";
+    else if (source.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+      label = playstation ? "R2" : nintendo ? "ZR" : "RT";
+    else if (source.axis <= SDL_GAMEPAD_AXIS_LEFTY)
+      label = "LS";
     else
-    {
-      DrawInputLegend(tester, true, bold);
-      EndInputLegend();
-    }
-    return;
+      label = "RS";
+    break;
+  default:
+    label = std::string(DOLPHIN_SDL_BUTTON_NAMES[static_cast<std::size_t>(source.button)]);
+    break;
   }
+  return DrawPadLabel(list, bold, at, height, label.c_str());
+}
 
-  if (tester.gamepad)
+// The inputs of one kind (keys, or the gamepad's) behind an input of the
+// emulated controller, each once.
+std::vector<InputSource> SourcesOfKind(const ControllerTester& tester, std::size_t input,
+                                       bool keys)
+{
+  std::vector<InputSource> sources;
+  for (const InputSource& source : tester.bindings[input].sources)
   {
-    draw_hint(Tr("Press buttons to test them."), LAUNCHER_ACCENT);
+    if (source.IsKey() != keys)
+      continue;
+    const bool seen = std::ranges::any_of(sources, [&](const InputSource& other) {
+      return other.button == source.button && other.axis == source.axis &&
+             other.direction == source.direction && other.key == source.key;
+    });
+    if (!seen)
+      sources.push_back(source);
   }
-  else if (tester.device.empty())
+  return sources;
+}
+
+// The profile keys of the rows, as launcher_controls.hpp takes them.
+std::vector<moderngekko::frontend::controls::ButtonKeys> RemapButtonKeys()
+{
+  std::vector<moderngekko::frontend::controls::ButtonKeys> buttons;
+  for (const RemapRow& row : REMAP_ROWS)
   {
-    draw_hint(Format(Tr("No controller in %s."), std::string(CONTROLLER_PROFILE_NAME).c_str()),
-              style.Colors[ImGuiCol_TextDisabled]);
+    moderngekko::frontend::controls::ButtonKeys keys;
+    for (const std::string_view key : PROFILE_INPUT_KEYS[row.input])
+    {
+      if (!key.empty())
+        keys.push_back(key);
+    }
+    buttons.push_back(std::move(keys));
   }
-  else
-  {
-    // "SDL/0/PS3 Controller" -> "PS3 Controller"
-    const std::size_t name_start = tester.device.find('/', tester.device.find('/') + 1);
-    const std::string name =
-        name_start == std::string::npos ? tester.device : tester.device.substr(name_start + 1);
-    draw_hint(Format(Tr("Connect %s."), name.c_str()), ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
-  }
-  if (!controller_art.texture)
-  {
-    DrawInputLegend(tester, false, bold);
-    EndInputLegend();
-    return;
-  }
-  // The drawing and the list beside it, in two columns when they fit, which
-  // are shorter than the drawing; in one otherwise.
-  const float art_aspect = (CONTROLLER_ART_MAX.x - CONTROLLER_ART_MIN.x) /
-                           (CONTROLLER_ART_MAX.y - CONTROLLER_ART_MIN.y);
-  const float gap = style.ItemSpacing.x * 2.0f;
-  const float width = std::floor(std::min(available * 0.42f, art_height * art_aspect));
-  DrawControllerArt(tester, controller_art, width, scale);
-  ImGui::SameLine(0.0f, gap);
-  const float list_width = available - width - gap;
-  if (list_width < 2.0f * 180.0f * scale + gap)
-  {
-    DrawInputLegend(tester, false, bold);
-    EndInputLegend();
-    return;
-  }
-  const std::size_t half = (LEGEND_ROWS.size() + 1) / 2;
-  // Each column as wide as its names need when both fit, so that fewer of
-  // them wrap; halves otherwise.
-  const float first_needs = LegendNaturalWidth(tester, false, bold, 0, half);
-  const float second_needs =
-      LegendNaturalWidth(tester, false, bold, half, LEGEND_ROWS.size() - half);
-  const float first_width = first_needs + second_needs + gap <= list_width ?
-                                std::floor(first_needs) :
-                                std::floor((list_width - gap) * 0.5f);
-  DrawInputLegend(tester, false, bold, 0, half, first_width);
-  EndInputLegend();
-  ImGui::SameLine(0.0f, gap);
-  DrawInputLegend(tester, false, bold, half, LEGEND_ROWS.size() - half,
-                  list_width - gap - first_width);
-  EndInputLegend();
+  return buttons;
 }
 } // namespace
 
@@ -2821,13 +3214,25 @@ int main(int argc, char** argv)
   int window_pixels_wide = 0;
   if (!SDL_GetWindowSizeInPixels(window, &window_pixels_wide, nullptr))
     window_pixels_wide = 0;
+  // The title screen and the scene behind the pages (Resources/title): with
+  // it, the launcher opens on it instead of the splash, and the scene takes
+  // the background's place. Its pictures are kept up to twice the window's
+  // width, as the camera starts close.
+  TitleScene title_scene;
+  const bool has_title =
+      title_scene.Load(renderer, release_directory, window_pixels_wide * 2.0f);
+  // Without the title scene, the PLAY page shows the banner and the pages
+  // have the sliding background (below); with it, neither is drawn, so
+  // neither is loaded.
   const LauncherBanner banner =
-      LoadLauncherBanner(renderer, release_directory, window_pixels_wide * 0.5f);
+      has_title ? LauncherBanner{} :
+                  LoadLauncherBanner(renderer, release_directory, window_pixels_wide * 0.5f);
   // The same banner in layers, that move (Resources/banner): shown instead
   // when it is there.
   LayeredBanner layered_banner;
-  layered_banner.Load(renderer, release_directory / "Resources" / "banner",
-                      window_pixels_wide * 0.5f);
+  if (!has_title)
+    layered_banner.Load(renderer, release_directory / "Resources" / "banner",
+                        window_pixels_wide * 0.5f);
   // The PLAY page's banner at the cursor, `width` wide: the one in layers, or
   // else the flat one. False with neither.
   const auto draw_banner = [&](float width) {
@@ -2839,24 +3244,23 @@ int main(int argc, char** argv)
       return false;
     return true;
   };
-  const LauncherImage controller_art = LoadLauncherImage(
-      renderer, release_directory, "launcher-controller.png", "launcher controller art");
-  const LauncherImage keyboard_art = LoadLauncherImage(
-      renderer, release_directory, "launcher-keyboard.png", "launcher keyboard art");
+  // The Controls page's drawings (Resources/controls): a gamepad with Xbox's
+  // layout, one with PlayStation's, and a keyboard.
+  const LauncherImage pad_art = LoadLauncherImage(renderer, release_directory,
+                                                  "controls/pad-xbox.png", "controls art");
+  const LauncherImage playstation_art = LoadLauncherImage(
+      renderer, release_directory, "controls/pad-playstation.png", "controls art");
+  const LauncherImage keyboard_art = LoadLauncherImage(renderer, release_directory,
+                                                       "controls/keyboard.png", "controls art");
   // The Mods & expansions page's picture of what expansions could be.
   const LauncherImage mods_art =
       LoadLauncherImage(renderer, release_directory, "launcher-mods.png", "launcher mods art",
                         false, window_pixels_wide * 0.4f);
   // The background's floor slides (RenderBackground in launcher_ui.hpp).
-  const LauncherImage background = LoadLauncherImage(
-      renderer, release_directory, "launcher-background.png", "launcher background", true);
-  // The title screen and the scene behind the pages (Resources/title): with
-  // it, the launcher opens on it instead of the splash, and the scene takes
-  // the background's place. Its pictures are kept up to twice the window's
-  // width, as the camera starts close.
-  TitleScene title_scene;
-  const bool has_title =
-      title_scene.Load(renderer, release_directory, window_pixels_wide * 2.0f);
+  const LauncherImage background =
+      has_title ? LauncherImage{} :
+                  LoadLauncherImage(renderer, release_directory, "launcher-background.png",
+                                    "launcher background", true);
   TitleIntro title_intro;
   // The title screen's corner: the version and the build's name
   // (MODERNGEKKO_BUILD_ID, the day and the commit), like "v0.3.0 · BUILD
@@ -2873,7 +3277,20 @@ int main(int argc, char** argv)
   // A page's glass switches on like an old TV when it opens
   // (launcher_arcade.hpp).
   arcade::TvSwitchOn page_switch_on;
+  // ...and switches off when the PLAY page (the scene alone) follows a page
+  // on glass: where that glass last was.
+  arcade::TvSwitchOff page_switch_off;
+  ImVec2 last_card_min(0.0f, 0.0f);
+  ImVec2 last_card_max(0.0f, 0.0f);
+  bool last_page_on_glass = false;
   arcade::TvSwitchOn popup_switch_on;
+  // ...and any window that opens over the pages (a popup, a selector's list)
+  // switches off where it was as it closes: the last one seen open.
+  arcade::TvSwitchOff popup_switch_off;
+  ImVec2 last_popup_min(0.0f, 0.0f);
+  ImVec2 last_popup_max(0.0f, 0.0f);
+  ImGuiID last_popup_id = 0;
+  bool last_popup_was_list = false;
   // A window of ours (What's new, Netplay) on glass: drawn under its
   // contents, and switching on like the pages.
   const auto draw_popup_glass = [&](double now) {
@@ -2900,6 +3317,23 @@ int main(int argc, char** argv)
   // With a title screen the music waits for its press: it starts as the
   // scene shows (TitleIntro::Music).
   const bool has_music = music.Play(music_path, config.music_volume, has_title);
+  // The music's name (Resources/title/music.txt), shown small in the top left
+  // corner while it plays and in Credits, and the people Credits thanks
+  // (thanks.txt).
+  CreditsThanks credits_thanks;
+  // NOW PLAYING (below): how much it shows (it fades with the pages) and
+  // the frame that last drew it.
+  float now_playing_shown = 0.0f;
+  double now_playing_at = 0.0;
+  {
+    const fs::path title_folder = release_directory / "Resources" / "title";
+    const auto music_lines = ReadCreditLines(title_folder / "music.txt");
+    if (!music_lines.empty())
+      credits_thanks.music = music_lines.front().details.empty()
+                                 ? music_lines.front().name
+                                 : music_lines.front().name + " - " + music_lines.front().Detail();
+    credits_thanks.people = ReadCreditLines(title_folder / "thanks.txt");
+  }
   bool music_held = has_title && has_music;
 #if defined(MODERNGEKKO_FRONTEND_VERSION) && defined(MODERNGEKKO_UPDATE_REPOSITORY)
   // Check for updates (launcher_update.hpp): GitHub is asked when the
@@ -2956,6 +3390,12 @@ int main(int argc, char** argv)
     }
     game_slots.push_back(std::move(slot));
   }
+  // Shown in the order of their titles everywhere (PLAY's choice, Game Files,
+  // Netplay): for SR-Source, Sonic Riders before Zero Gravity. The main game
+  // (the first of MODERNGEKKO_GAMES, the one the DOL patch is for) stays the
+  // main game.
+  std::stable_sort(game_slots.begin(), game_slots.end(),
+                   [](const GameSlot& a, const GameSlot& b) { return a.game.title < b.game.title; });
   if (!current_metadata)
   {
     for (const GameSlot& slot : game_slots)
@@ -3006,7 +3446,7 @@ int main(int argc, char** argv)
   const auto& resolutions = moderngekko::frontend::SupportedResolutions();
   const auto& graphics_backends =
       moderngekko::frontend::SupportedGraphicsBackends();
-  bool show_fps_in_title = config.show_fps_in_title;
+  std::string fps_counter = config.fps_counter;
   bool fullscreen = config.fullscreen;
   std::array<char, 31> netplay_nickname{};
   std::array<char, 256> netplay_address{};
@@ -3182,7 +3622,7 @@ int main(int argc, char** argv)
     }
     std::string error;
     if (!moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
-                                           show_fps_in_title, controllers[index].device, &error))
+                                           fps_counter, controllers[index].device, &error))
     {
       std::lock_guard lock(dialog.mutex);
       dialog.error = std::move(error);
@@ -3193,7 +3633,7 @@ int main(int argc, char** argv)
     config.controller = selected_controller;
     config.controllers = configured_controllers;
     config.resolution = resolutions[resolution_index].text;
-    config.show_fps_in_title = show_fps_in_title;
+    config.fps_counter = fps_counter;
     controller_profile_exists = true;
     controller_status = {CONTROLLER_MAPPED_STATUS};
     controller_tester.loaded = false;  // read the new profile on the next frame
@@ -3206,7 +3646,7 @@ int main(int argc, char** argv)
     std::string error;
     if (!RetargetControllerProfile(controller_profile, controllers[index].device, &error) ||
         !moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
-                                           show_fps_in_title, controllers[index].device, &error))
+                                           fps_counter, controllers[index].device, &error))
     {
       std::lock_guard lock(dialog.mutex);
       dialog.error = std::move(error);
@@ -3217,7 +3657,7 @@ int main(int argc, char** argv)
     config.controller = selected_controller;
     config.controllers = configured_controllers;
     config.resolution = resolutions[resolution_index].text;
-    config.show_fps_in_title = show_fps_in_title;
+    config.fps_counter = fps_counter;
     controller_index = index;
     controller_status = {MODERNGEKKO_UI_TEXT("%s now uses %s with the same buttons"),
                          std::string(CONTROLLER_PROFILE_NAME), controllers[index].label};
@@ -3239,7 +3679,7 @@ int main(int argc, char** argv)
     if (!moderngekko::frontend::GenerateControllerConfig(user_directory, keyboard_device,
                                                          &message) ||
         !moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
-                                           show_fps_in_title, keyboard_device, &error))
+                                           fps_counter, keyboard_device, &error))
     {
       std::lock_guard lock(dialog.mutex);
       dialog.error = error.empty() ? std::move(message) : std::move(error);
@@ -3250,7 +3690,7 @@ int main(int argc, char** argv)
     config.controller = selected_controller;
     config.controllers = configured_controllers;
     config.resolution = resolutions[resolution_index].text;
-    config.show_fps_in_title = show_fps_in_title;
+    config.fps_counter = fps_counter;
     controller_profile_exists = true;
     controller_index = -1;
     controller_status = keyboard_only_status;
@@ -3347,14 +3787,18 @@ int main(int argc, char** argv)
   bool launch_from_black = false;
   LauncherPage current_page = LauncherPage::Play;
   // Moving through the launcher with a gamepad.
-  // The Controls page tests the controller: while it does, the gamepad's
-  // buttons and the keyboard's keys only light the tester up, and neither
-  // moves through the launcher. Opening the page starts the test; holding B,
-  // or Escape, stops it, and Test buttons starts it again.
-  bool controls_testing = true;
-  // The page was reached with LB or RB: passing through Controls that way
-  // doesn't start the test.
-  bool page_by_shoulder = false;
+  // The Controls page's CHANGE waits for a button or key: meanwhile the
+  // gamepad's buttons and the keyboard's keys go to it alone, and neither
+  // moves through the launcher (Escape cancels).
+  InputCapture input_capture;
+  // The page has just opened (its sub-page is chosen then), the row of its
+  // list pointed at last frame, the time a second press of RESET TO DEFAULT
+  // resets until, and what the last change did (shown for a few seconds).
+  bool controls_opened = false;
+  std::optional<std::size_t> controls_marked_row;
+  double controls_reset_armed_until = 0.0;
+  StatusText controls_change;
+  double controls_change_at = -100.0;
   LauncherPage shown_page = current_page;
   // Next frame, the bar's tab for the page shown takes the focus (after
   // B, LB or RB).
@@ -3404,6 +3848,29 @@ int main(int argc, char** argv)
   // [Mods] says which are on.
   std::vector<moderngekko::frontend::FileMod> file_mods;
   std::vector<moderngekko::frontend::FileModProblem> file_mod_problems;
+  // The mod the page shows on its right (its folder's name), and the mods'
+  // pictures, read once each (by file and date, so a new picture is read
+  // again; a picture that can't be read stays empty).
+  std::string selected_mod;
+  std::map<std::string, LauncherImage> mod_pictures;
+  const auto load_mod_picture = [&](const fs::path& path) {
+    LauncherImage image;
+    SDL_Surface* surface = moderngekko::frontend::LoadPictureFile(path);
+    if (!surface)
+    {
+      std::cout << "mod picture: " << SDL_GetError() << '\n';
+      return image;
+    }
+    ShrinkForDrawing(surface, static_cast<float>(window_pixels_wide) * 0.6f);
+    if (surface->w > 0 && surface->h > 0)
+    {
+      image.texture = SDL_CreateTextureFromSurface(renderer, surface);
+      if (image.texture)
+        image.aspect = static_cast<float>(surface->h) / static_cast<float>(surface->w);
+    }
+    SDL_DestroySurface(surface);
+    return image;
+  };
   const auto open_mods_page = [&] {
     current_page = LauncherPage::Mods;
     installed_mods = moderngekko::frontend::ListInstalledMods(mod_folders);
@@ -3466,7 +3933,8 @@ int main(int argc, char** argv)
   const auto start_game = [&](LaunchMode mode, bool from_black) -> bool
   {
     const double now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
-    transition.Start(now, from_black);
+    // Over the title scene, the launch animation takes it to black.
+    transition.Start(now, from_black, has_title);
     std::string launch_error;
     if (!WriteDefaultGame(user_directory, release_directory, current_game,
                           &launch_error))
@@ -3772,6 +4240,8 @@ int main(int argc, char** argv)
   // stop, once it has gone on for a while.
   const auto loading_text = [&](double now) {
     LoadingText text;
+    // The bar near the bottom (its amount is the transition's).
+    text.preparing = Tr("PREPARING RESOURCES");
     if (!session.process || session.hidden || session.cancelled)
       return text;
     if (now >= next_progress_read && !session.progress_file.empty())
@@ -3781,7 +4251,10 @@ int main(int argc, char** argv)
     }
     if (files_checked)
     {
-      text.status = Format(Tr("Checking the game files: %d%%"), *files_checked);
+      // Netplay's first check of the game files: the bar shows how far it
+      // has got, under its name, and why under the chevrons.
+      text.preparing = Tr("CHECKING THE GAME FILES");
+      text.bar_percent = *files_checked;
       text.detail = Tr("Only the first time: Netplay makes sure every player has the same game.");
     }
     if (now - session.started >= LOADING_CANCEL_AFTER)
@@ -3803,6 +4276,8 @@ int main(int argc, char** argv)
     {
       config.effect = saved.effect;
       config.game_volume = saved.game_volume;
+      config.fps_counter = saved.fps_counter;
+      fps_counter = saved.fps_counter;
       config.game_border = saved.game_border;
       config.resolution = saved.resolution;
       for (std::size_t i = 0; i < resolutions.size(); ++i)
@@ -3821,11 +4296,54 @@ int main(int argc, char** argv)
     refresh_controllers();
   };
   if (has_title)
+  {
     title_intro.Start(static_cast<double>(SDL_GetTicksNS()) / 1e9, title_scene.MoveSeconds());
+    // Resources/title/loading.wav loops while the title screen waits for its
+    // press (the music is held until then).
+    if (const moderngekko::frontend::SoundEffect* loading = title_scene.LoadingSound())
+      music.PlayLoop(*loading);
+  }
   else
     splash.Start(static_cast<double>(SDL_GetTicksNS()) / 1e9);
+  // At most 60 frames a second (a 144 Hz screen, or a driver that ignores
+  // VSync, would draw the launcher many more times for nothing), 30 when the
+  // window isn't in front, 10 when it is minimized: what is left of a frame's
+  // time is slept away before the next.
+  Uint64 frame_started = SDL_GetTicksNS();
+  // MODERNGEKKO_LAUNCHER_STATS=1: every 5 seconds, how many frames were
+  // drawn and where their time went, on the terminal (the pages' frames).
+  const bool print_stats = [] {
+    const char* value = SDL_getenv("MODERNGEKKO_LAUNCHER_STATS");
+    return value && *value && *value != '0';
+  }();
+  struct FrameStats
+  {
+    Uint64 since = 0;
+    int frames = 0;
+    Uint64 blur = 0;
+    Uint64 interface = 0;
+    Uint64 draw = 0;
+    Uint64 present = 0;
+  } frame_stats;
+  frame_stats.since = SDL_GetTicksNS();
+  if (print_stats)
+  {
+    const char* name = SDL_GetRendererName(renderer);
+    std::cout << "launcher stats: renderer " << (name ? name : "?") << '\n';
+  }
   while (!done)
   {
+    {
+      const SDL_WindowFlags window_flags = SDL_GetWindowFlags(window);
+      const Uint64 frame_ns = (window_flags & SDL_WINDOW_MINIMIZED)       ? 100'000'000ULL
+                              : (window_flags & SDL_WINDOW_INPUT_FOCUS) ? 16'000'000ULL
+                                                                         : 33'333'333ULL;
+      const Uint64 elapsed = SDL_GetTicksNS() - frame_started;
+      // A plain sleep (SDL_DelayPrecise spins its last millisecond).
+      if (elapsed + 500'000ULL < frame_ns)
+        SDL_DelayNS(frame_ns - elapsed);
+      frame_started = SDL_GetTicksNS();
+    }
     bool controllers_changed = false;
     SDL_Event event;
     bool cancel_loading = false;
@@ -3875,8 +4393,12 @@ int main(int argc, char** argv)
         const bool button = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         if (title_intro.Active(now) && (key || click || button))
         {
-          if (title_intro.Waiting() && title_scene.Sound())
-            music.PlayEffect(*title_scene.Sound());
+          if (title_intro.Waiting())
+          {
+            music.StopLoop(0.4);
+            if (title_scene.Sound())
+              music.PlayEffect(*title_scene.Sound());
+          }
           title_intro.Press(now);
           pad_waits_for_release = pad_waits_for_release || button;
         }
@@ -3905,6 +4427,10 @@ int main(int argc, char** argv)
       std::error_code ignored;
       if (!ended && !transition.IsGameShown() && fs::exists(session.ready_file, ignored))
         transition.GameShown(now);
+      // The loading sounds go with the loading screen (after its least
+      // time).
+      if (transition.ArtLeaving(now))
+        music.StopLoop(GameTransition::ART_OUT);
       // The runner opens its window (launcher_handoff.hpp): the launcher goes
       // over it, while the player is looking at the launcher, until its first
       // picture.
@@ -3918,6 +4444,10 @@ int main(int argc, char** argv)
       }
       if (!ended && transition.TimeToHide(now))
       {
+        // The file the runner made goes: the Netplay lobby shows its window
+        // once it has (launcher_handoff.hpp).
+        if (!session.ready_file.empty())
+          fs::remove(session.ready_file, ignored);
         music.Stop();
         session.placed = SDL_GetWindowPosition(window, &session.x, &session.y);
         SDL_SetWindowAlwaysOnTop(window, false);
@@ -3928,12 +4458,12 @@ int main(int argc, char** argv)
       }
       else if (!ended)
       {
-        // The music fades out meanwhile.
+        // The music fades out meanwhile; the loading sounds don't.
         const int level = static_cast<int>(
             std::lround(config.music_volume * transition.MusicLevel(now)));
         if (level != music_level)
         {
-          music.SetVolume(level);
+          music.SetMusicVolume(level);
           music_level = level;
         }
       }
@@ -3999,21 +4529,24 @@ int main(int argc, char** argv)
     }
     UpdateControllerTester(controller_tester, current_page == LauncherPage::Controls,
                            controller_profile, controllers);
-    // Opening the Controls page starts testing the controller, unless LB or
-    // RB only pass through it (Test buttons or Y start it then). While it
-    // tests, the keyboard's keys and the gamepad's buttons must not also move
-    // ImGui's focus or press the page's buttons.
+    // A page that opens: the Controls page chooses its sub-page, and its wait
+    // for a button ends. While it waits, the keyboard's keys and the
+    // gamepad's buttons must not also move ImGui's focus or press the page's
+    // buttons.
     if (current_page != shown_page)
     {
-      if (current_page == LauncherPage::Controls)
-        controls_testing = !page_by_shoulder;
+      input_capture.active = false;
+      controls_opened = current_page == LauncherPage::Controls;
       shown_page = current_page;
       page_switch_on.Start(static_cast<double>(SDL_GetTicksNS()) / 1e9);
+      if (last_page_on_glass && has_title && current_page == LauncherPage::Play &&
+          current_metadata)
+        page_switch_off.Start(static_cast<double>(SDL_GetTicksNS()) / 1e9, last_card_min,
+                              last_card_max);
       if (title_scene.PageSound())
         music.PlayEffect(*title_scene.PageSound());
     }
-    page_by_shoulder = false;
-    const bool testing_controls = current_page == LauncherPage::Controls && controls_testing;
+    const bool capturing_input = current_page == LauncherPage::Controls && input_capture.active;
     // While the launcher goes to black or comes back from it, or opens,
     // nothing in it answers.
     const bool fading = transition.Active(static_cast<double>(SDL_GetTicksNS()) / 1e9) ||
@@ -4024,11 +4557,11 @@ int main(int argc, char** argv)
     else
       io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
     // The game selection screen reads the keys and buttons itself.
-    if (testing_controls || game_select.IsOpen() || fading)
+    if (capturing_input || game_select.IsOpen() || fading)
       io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
     else
       io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    if (testing_controls || pad_waits_for_release || game_select.IsOpen() || fading)
+    if (capturing_input || pad_waits_for_release || game_select.IsOpen() || fading)
       io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     else
       io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
@@ -4059,17 +4592,23 @@ int main(int argc, char** argv)
       }
     }
 
+    // The scene blurred for the pages' glass (launcher_arcade.hpp), before
+    // the frame's widgets: they draw with the texture it makes, so it must
+    // not change (as when the window changes size) between them and the
+    // drawing.
+    const Uint64 stats_blur_start = SDL_GetTicksNS();
+    // Not while launching: the glass is fading out over a scene that comes
+    // apart.
+    if (has_title && !transition.Launch(static_cast<double>(SDL_GetTicksNS()) / 1e9))
+      title_scene.UpdateBlur(renderer, static_cast<double>(SDL_GetTicksNS()) / 1e9);
+    const Uint64 stats_interface_start = SDL_GetTicksNS();
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
     // After the title screen the pages come in over its scene, which leans
-    // with the mouse.
+    // with the mouse (the whole interface fades in: FadeDrawData, below).
     if (has_title)
-    {
       title_scene.TrackMouse(io.MousePos, io.DisplaySize, io.DeltaTime);
-      ImGui::GetStyle().Alpha =
-          std::max(title_intro.Pages(static_cast<double>(SDL_GetTicksNS()) / 1e9), 0.01f);
-    }
     // An error stays on screen until the next thing the user does. Cleared
     // before the widgets run, so an action that fails again this frame shows
     // its fresh message instead of an outdated one.
@@ -4118,27 +4657,13 @@ int main(int argc, char** argv)
     const bool popup_cancel =
         !item_was_active && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
                              (pad_moves && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)));
-    if (testing_controls)
-    {
-      // Holding B (any gamepad's) for a moment, or Escape, stops the test.
-      const ImGuiKeyData* back = ImGui::GetKeyData(ImGuiKey_GamepadFaceRight);
-      constexpr float HOLD_TO_STOP = 0.8f;
-      if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-          (back->Down && back->DownDuration >= HOLD_TO_STOP &&
-           back->DownDurationPrev < HOLD_TO_STOP))
-      {
-        controls_testing = false;
-        focus_sidebar = true;
-        // B is still held: it moves nothing until it is let go.
-        pad_waits_for_release = true;
-      }
-    }
-    else if (!popup_was_open && !item_was_active && !viewer_was_open && !game_select.IsOpen() &&
+    // While the Controls page waits for a button or key, it reads them itself.
+    if (!capturing_input && !popup_was_open && !item_was_active && !viewer_was_open && !game_select.IsOpen() &&
              !fading &&
              !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
     {
       // LB and RB, or Q and E on the keyboard: the page before or after this
-      // one in the bar of pages.
+      // one in the carousel, going round.
       int step = pad_moves ? static_cast<int>(ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) -
                                  static_cast<int>(ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) :
                              0;
@@ -4149,22 +4674,24 @@ int main(int argc, char** argv)
       {
         const auto shown = std::ranges::find(LAUNCHER_PAGES, current_page,
                                              &std::pair<LauncherPage, const char*>::first);
-        const auto index = std::distance(LAUNCHER_PAGES.begin(), shown) + step;
-        if (index >= 0 && index < static_cast<std::ptrdiff_t>(LAUNCHER_PAGES.size()))
+        // Round and round: after the last page, the first, and back.
+        const auto count = static_cast<std::ptrdiff_t>(LAUNCHER_PAGES.size());
+        const auto index =
+            ((std::distance(LAUNCHER_PAGES.begin(), shown) + step) % count + count) % count;
         {
           go_to_page(LAUNCHER_PAGES[static_cast<std::size_t>(index)].first);
           focus_sidebar = true;
-          page_by_shoulder = true;
         }
       }
-      // Y on the Controls page: test the buttons, as Test buttons does.
-      if (pad_moves && step == 0 && current_page == LauncherPage::Controls &&
-          controller_profile_exists && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false))
-        controls_testing = true;
-      // B or Escape: back to the bar of pages, on the page shown.
+      // B or Escape: back to the bar of pages, on the page shown, with
+      // Resources/title/close.wav.
       if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
           (pad_moves && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
+      {
         focus_sidebar = true;
+        if (title_scene.CloseSound())
+          music.PlayEffect(*title_scene.CloseSound());
+      }
       // Up from the bar of pages, or the first move with nothing focused
       // yet: into the page, on its first control.
       const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow) ||
@@ -4222,14 +4749,14 @@ int main(int argc, char** argv)
       backdrop.size = window_size;
     }
     const float margin = ImGui::GetStyle().WindowPadding.x;
-    // The carousel of pages along the bottom, over the scene.
+    // The bar of pages along the bottom, over the scene.
     const float carousel_top = window_size.y - arcade::CarouselHeight(scale) - 10.0f * scale;
     std::string footer_error;
     {
       std::lock_guard lock(dialog.mutex);
       footer_error = dialog.error;
     }
-    // An error sits just above the carousel, on glass.
+    // An error sits just above the bar of pages, on glass.
     const float error_height =
         footer_error.empty() ? 0.0f : ImGui::GetTextLineHeight() + 14.0f * scale;
     const float page_bottom = carousel_top - error_height - 8.0f * scale;
@@ -4365,9 +4892,10 @@ int main(int argc, char** argv)
           }
           else
           {
-            // Over the title scene, under its logo: LAUNCH, and beside it two
-            // small round buttons, Y for what's new and X for Netplay (their
-            // names show when pointed at). Nothing else, so the scene stays
+            // Over the title scene, under its logo: LAUNCH, and beside it Y
+            // for what's new and X for Netplay (their names show when pointed
+            // at); under them, with more than one game installed, which one
+            // LAUNCH starts. Small and flat, nothing else, so the scene stays
             // clear.
             const ImVec2 spot = arcade::ScenePoint(ImVec2(0.5f, 0.375f), window_size,
                                                    title_scene.PictureAspect());
@@ -4375,33 +4903,52 @@ int main(int argc, char** argv)
             float row_y = window_origin.y + spot.y;
             const bool glyph_keys = last_input == LastInput::Keyboard ||
                                     (io.BackendFlags & ImGuiBackendFlags_HasGamepad) == 0;
-            const float pill_height = std::round(38.0f * scale);
+            const float pill_height = std::round(30.0f * scale);
             const float pill_width =
                 arcade::LaunchPillWidth(fonts.bold, pill_height, Tr("LAUNCH"), glyph_keys);
-            const float round_size = std::round(30.0f * scale);
-            const float round_gap = 12.0f * scale;
+            // Under LAUNCH, Y and X with their names beside them, so they
+            // say what they are at a glance (a row of their own: the scene's
+            // racers stand at the sides).
+            const float round_size = std::round(24.0f * scale);
+            const float round_gap = 22.0f * scale;
             const bool has_notes = !patch_notes.empty();
-            const float row_width = pill_width + (round_size + round_gap) * (has_notes ? 2.0f : 1.0f);
-            float row_x = centre_x - row_width * 0.5f;
-            ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+            const float notes_width = has_notes ? arcade::GlyphButtonWidth(fonts.bold, round_size, "N",
+                                                                           Tr("What's new?"), glyph_keys)
+                                                : 0.0f;
+            const float netplay_width =
+                arcade::GlyphButtonWidth(fonts.bold, round_size, "M", Tr("Netplay"), glyph_keys);
+            const float row_width = netplay_width + (has_notes ? notes_width + round_gap : 0.0f);
+            ImGui::SetCursorScreenPos(ImVec2(std::round(centre_x - pill_width * 0.5f), row_y));
+            // LAUNCH starts the game chosen under it (the last one played
+            // until then), straight away; with none installed it leads to
+            // Game Files.
             if (arcade::LaunchPill("##launch", Tr("LAUNCH"), fonts.bold, pill_height, scale,
                                    pad_style, glyph_keys))
-              press_play();
-            row_x += pill_width + round_gap;
+            {
+              if (!current_metadata)
+                go_to_page(LauncherPage::GameFiles);
+              else if (ensure_controller())
+              {
+                launch_mode = LaunchMode::Solo;
+                done = true;
+              }
+            }
+            row_y += pill_height + 14.0f * scale;
+            float row_x = std::round(centre_x - row_width * 0.5f);
             bool open_notes = false;
             if (has_notes)
             {
-              ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + (pill_height - round_size) * 0.5f));
-              open_notes = arcade::RoundButton("##whats_new_button", PadButton::North, "N",
-                                               Tr("What's new"), fonts.bold, round_size, scale,
+              ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+              open_notes = arcade::GlyphButton("##whats_new_button", PadButton::North, "N",
+                                               Tr("What's new?"), fonts.bold, round_size, scale,
                                                pad_style, glyph_keys);
-              row_x += round_size + round_gap;
+              row_x += notes_width + round_gap;
             }
-            ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + (pill_height - round_size) * 0.5f));
+            ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
             bool open_netplay =
-                arcade::RoundButton("##netplay_button", PadButton::West, "M", Tr("Netplay"),
+                arcade::GlyphButton("##netplay_button", PadButton::West, "M", Tr("Netplay"),
                                     fonts.bold, round_size, scale, pad_style, glyph_keys);
-            row_y += pill_height + 34.0f * scale;
+            row_y += round_size + 26.0f * scale;
             // Y and X on a gamepad, N and M on the keyboard, do what the
             // round buttons do.
             const bool no_popup = !ImGui::IsPopupOpen(
@@ -4415,88 +4962,71 @@ int main(int argc, char** argv)
             if (keys_free && ((pad_moves && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false)) ||
                               ImGui::IsKeyPressed(ImGuiKey_M, false)))
               open_netplay = true;
+            // Each with its own sound (Resources/title/whatsnew.wav and
+            // netplay.wav).
             if (open_notes)
             {
               ImGui::OpenPopup("##whats_new");
               popup_switch_on.Start(frame_time);
+              if (title_scene.WhatsNewSound())
+                music.PlayEffect(*title_scene.WhatsNewSound());
             }
             if (open_netplay)
             {
               ImGui::OpenPopup("##netplay_choice");
               popup_switch_on.Start(frame_time);
+              if (title_scene.NetplaySound())
+                music.PlayEffect(*title_scene.NetplaySound());
             }
 
-            // A game that isn't installed yet: a note that leads to Game Files.
-            if (moderngekko::frontend::PlaysSeveralGames())
+            // Which game LAUNCH starts, when more than one is installed:
+            // ◀ title ▶ on a flat nearly black pill (the scene's sky is pale), no
+            // border or shadow. Only the installed ones; the choice stays for
+            // Netplay too, and the game started is remembered (default game).
+            std::vector<const GameSlot*> installed;
+            for (const GameSlot& slot : game_slots)
             {
-              for (const GameSlot& slot : game_slots)
+              if (slot.metadata)
+                installed.push_back(&slot);
+            }
+            if (installed.size() > 1)
+            {
+              const GameSlot* chosen = installed.front();
+              float longest = 0.0f;
+              for (const GameSlot* slot : installed)
               {
-                if (slot.metadata)
-                  continue;
-                const std::string text =
-                    Format(Tr("NOT INSTALLED \xC2\xB7 %s"), slot.game.disc_id.c_str());
-                const ImVec2 text_size = ImGui::CalcTextSize(text.c_str());
-                const ImVec2 box(text_size.x + 20.0f * scale, text_size.y + 8.0f * scale);
-                const ImVec2 min(centre_x - box.x * 0.5f, row_y);
-                ImGui::SetCursorScreenPos(min);
-                ImGui::PushID(slot.game.disc_id.c_str());
-                if (ImGui::InvisibleButton("##not_installed", box, ImGuiButtonFlags_EnableNav))
-                  go_to_page(LauncherPage::GameFiles);
-                ImGui::PopID();
-                const bool hovered = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-                ImGui::SetItemTooltip("%s", Tr("Not installed: extract it in Game Files."));
-                ImDrawList* list = ImGui::GetWindowDrawList();
-                arcade::Glass(list, min, ImVec2(min.x + box.x, min.y + box.y), box.y * 0.5f,
-                              scale, hovered ? 0.7f : 0.55f);
-                list->AddText(ImVec2(min.x + 10.0f * scale, min.y + 4.0f * scale),
-                              ImGui::GetColorU32(ImVec4(1.0f, 0.75f, 0.3f, 1.0f)), text.c_str());
-                row_y += box.y + 6.0f * scale;
+                if (current_metadata &&
+                    slot->game.disc_id == current_metadata.metadata->disc_id)
+                  chosen = slot;
+                longest = std::max(longest, ImGui::CalcTextSize(slot->game.title.c_str()).x);
               }
-            }
-
-            // Which savestate the next PLAY starts from, when there are any.
-            if (!launcher_savestates.empty())
-            {
-              const char* label = Tr("Start from savestate");
-              const std::string preview =
-                  selected_savestate >= 0 ?
-                      SavestateLabel(
-                          launcher_savestates[static_cast<std::size_t>(selected_savestate)],
-                          selected_savestate == 0) :
-                      std::string(Tr("Normal boot"));
-              const float combo_width = 240.0f * scale;
-              const float padding = 10.0f * scale;
-              const float total = padding * 2.0f + ImGui::CalcTextSize(label).x +
-                                  ImGui::GetStyle().ItemSpacing.x + combo_width;
-              const ImVec2 min(centre_x - total * 0.5f, row_y);
-              arcade::Glass(ImGui::GetWindowDrawList(), min,
-                            ImVec2(min.x + total, min.y + ImGui::GetFrameHeight() + 8.0f * scale),
-                            (ImGui::GetFrameHeight() + 8.0f * scale) * 0.5f, scale, 0.55f);
-              ImGui::SetCursorScreenPos(ImVec2(min.x + padding, min.y + 4.0f * scale));
-              ImGui::AlignTextToFramePadding();
-              ImGui::TextUnformatted(label);
-              ImGui::SameLine();
-              ImGui::SetNextItemWidth(combo_width);
-              if (ImGui::BeginCombo("##launch_savestate", preview.c_str()))
+              // Room for the longest title between ◀ and ▶.
+              const float height = ImGui::GetFrameHeight();
+              const float selector_width =
+                  std::round(std::max(170.0f * scale, longest + height * 2.2f + 16.0f * scale));
+              const float padding = 4.0f * scale;
+              const ImVec2 min(std::round(centre_x - selector_width * 0.5f), row_y);
+              ImGui::GetWindowDrawList()->AddRectFilled(
+                  ImVec2(min.x - padding, min.y - padding),
+                  ImVec2(min.x + selector_width + padding, min.y + height + padding),
+                  arcade::Colour(arcade::INK, 0.86f), height * 0.5f + padding);
+              ImGui::SetCursorScreenPos(min);
+              ImGui::SetNextItemWidth(selector_width);
+              if (arcade::BeginSelector("##launch_game", chosen->game.title.c_str()))
               {
-                const bool normal_boot_selected = selected_savestate < 0;
-                if (ImGui::Selectable(Tr("Normal boot"), normal_boot_selected))
-                  selected_savestate = -1;
-                if (normal_boot_selected)
-                  ImGui::SetItemDefaultFocus();
-                for (std::size_t i = 0; i < launcher_savestates.size(); ++i)
+                for (const GameSlot* slot : installed)
                 {
-                  const std::string state = SavestateLabel(launcher_savestates[i], i == 0);
-                  const bool selected = selected_savestate == static_cast<int>(i);
-                  if (ImGui::Selectable(state.c_str(), selected))
-                    selected_savestate = static_cast<int>(i);
+                  const bool selected = slot == chosen;
+                  if (arcade::SelectorItem(slot->game.title.c_str(), selected) && !selected)
+                  {
+                    choose_game(*slot);
+                    summary_stale = true;
+                  }
                   if (selected)
                     ImGui::SetItemDefaultFocus();
                 }
-                ImGui::EndCombo();
+                arcade::EndSelector();
               }
-              if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", Tr("Savestates are available for solo play only."));
             }
 
             // X: host or join a Netplay session (the Netplay window below).
@@ -4894,7 +5424,7 @@ int main(int argc, char** argv)
                                          : configured_controllers;
                 config.controller = config.controllers.front();
                 config.resolution = resolutions[resolution_index].text;
-                config.show_fps_in_title = show_fps_in_title;
+                config.fps_counter = fps_counter;
                 std::string error;
                 if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
                 {
@@ -5015,9 +5545,8 @@ int main(int argc, char** argv)
         settings_title_at.x +
         arcade::TextSize(fonts.bold, 28.0f * scale, arcade::Capitals(Tr("Settings")).c_str()).x +
         52.0f * scale;
-    DrawPageHeader(Tr("Settings"),
-                   Tr("Changes are saved right away and apply the next time you press PLAY."),
-                   fonts.bold);
+    arcade::PageTitle(Tr("Settings"), fonts.bold, scale);
+    ImGui::Spacing();
     // Two sub-pages instead of scrolling (LT and RT, or their names, after
     // the title; dots at the bottom): the game and its window; the picture
     // and the sound.
@@ -5026,11 +5555,27 @@ int main(int argc, char** argv)
         "##settings_sub", {Tr("Game"), Tr("Picture & sound")}, fonts.bold, settings_tabs_left,
         settings_title_at.y, scale, pad_moves && !fading && !popup_was_open,
         &settings_sub_changed);
-    if (settings_sub_changed && title_scene.PageSound())
-      music.PlayEffect(*title_scene.PageSound());
+    if (settings_sub_changed && title_scene.SubPageSound())
+      music.PlayEffect(*title_scene.SubPageSound());
     arcade::PageDots(2, settings_sub, fonts.bold,
                      ImGui::GetWindowPos().x + ImGui::GetWindowWidth() * 0.5f,
                      ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - 20.0f * scale, scale);
+    // What a setting does shows in a strip at the bottom of the page (see
+    // below): the one pointed at, or else the one the gamepad or the keyboard
+    // is on. Called right after the setting's control.
+    std::string settings_hint;
+    bool settings_hint_hovered = false;
+    const auto describe = [&](std::string text) {
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+        settings_hint = std::move(text);
+        settings_hint_hovered = true;
+      }
+      else if (!settings_hint_hovered && ImGui::IsItemFocused())
+      {
+        settings_hint = std::move(text);
+      }
+    };
     // Two columns of about the same height, so the page fits the window:
     // first the game window on the left, the CPU core and the language on the
     // right; then the picture on the left and the sound on the right.
@@ -5046,6 +5591,8 @@ int main(int argc, char** argv)
           std::max(display_label_width, ImGui::CalcTextSize(Tr("4:3 borders")).x);
     display_label_width = std::max(display_label_width, ImGui::CalcTextSize(Tr("Window size")).x);
     display_label_width = std::max(display_label_width, ImGui::CalcTextSize(Tr("Shape")).x);
+    display_label_width =
+        std::max(display_label_width, ImGui::CalcTextSize(Tr("FPS counter")).x);
     const float display_list_x =
         std::max(display_label_x + display_label_width + 16.0f * scale, arcade::ControlX());
     arcade::RowLine();
@@ -5063,7 +5610,7 @@ int main(int argc, char** argv)
           const std::string previous = config.aspect_ratio;
           config.aspect_ratio = aspect_ratios[i].value;
           config.resolution = resolutions[resolution_index].text;
-          config.show_fps_in_title = show_fps_in_title;
+          config.fps_counter = fps_counter;
           config.controller = selected_controller;
           std::string error;
           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5087,8 +5634,7 @@ int main(int argc, char** argv)
       }
       arcade::EndSelector();
     }
-    ImGui::SetItemTooltip("%s",
-                          Tr("Netplay: the host's 16:9 or 4:3 choice applies to every player."));
+    describe(Tr("Netplay: the host's 16:9 or 4:3 choice applies to every player."));
     // Custom: the shape's width and height, typed or picked from the usual
     // ones. Saved as soon as they make a shape from 1:1 to 6:1.
     if (config.aspect_ratio == "custom")
@@ -5101,7 +5647,7 @@ int main(int argc, char** argv)
         const std::string previous = config.custom_aspect;
         config.custom_aspect = text;
         config.resolution = resolutions[resolution_index].text;
-        config.show_fps_in_title = show_fps_in_title;
+        config.fps_counter = fps_counter;
         config.controller = selected_controller;
         std::string error;
         if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5168,11 +5714,13 @@ int main(int argc, char** argv)
                                      "fullscreen, choose your screen's shape."));
       ImGui::PopTextWrapPos();
     }
-    if (!game_borders.borders.empty())
+    if (!game_borders.borders.empty() && config.aspect_ratio == "4:3")
     {
-      // None, Random (one picked each time the game opens) or one of the
-      // build's borders, by the name in the launcher's language. A border
-      // config.ini names but the build lacks shows none, and so says None.
+      // Only for a 4:3 game: None (the picture fills the window, as it
+      // does without borders), Random (one picked each time the game opens)
+      // or one of the build's borders, by the name in the launcher's
+      // language. A border config.ini names but the build lacks shows none,
+      // and so says None.
       const char* border_language =
           moderngekko::frontend::LanguageCode(moderngekko::frontend::ActiveLanguage());
       const std::string shown_border =
@@ -5190,7 +5738,7 @@ int main(int argc, char** argv)
         const std::string previous = config.game_border;
         config.game_border = setting;
         config.resolution = resolutions[resolution_index].text;
-        config.show_fps_in_title = show_fps_in_title;
+        config.fps_counter = fps_counter;
         config.controller = selected_controller;
         std::string error;
         if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5218,7 +5766,7 @@ int main(int argc, char** argv)
           choose_border("none");
         if (shown_border == "none")
           ImGui::SetItemDefaultFocus();
-        describe_border(Tr("Black bars beside the game."));
+        describe_border(Tr("The 4:3 picture fills the window, as it is."));
         if (arcade::SelectorItem(Tr("Random"), shown_border == "random"))
           choose_border("random");
         if (shown_border == "random")
@@ -5236,8 +5784,8 @@ int main(int argc, char** argv)
         }
         arcade::EndSelector();
       }
-      ImGui::SetItemTooltip("%s", Tr("Pictures beside the game when it is shown in 4:3 on a "
-                                     "wider screen. In Netplay too, only you see your choice."));
+      describe(Tr("With a border, the 4:3 picture keeps its shape and the moving border fills "
+                  "the sides. In Netplay too, only you see your choice."));
     }
     {
       // The game window's size out of fullscreen. A size config.ini has
@@ -5269,7 +5817,7 @@ int main(int argc, char** argv)
             const std::string previous = config.window_size;
             config.window_size = option.value;
             config.resolution = resolutions[resolution_index].text;
-            config.show_fps_in_title = show_fps_in_title;
+            config.fps_counter = fps_counter;
             config.controller = selected_controller;
             std::string error;
             if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5290,8 +5838,54 @@ int main(int argc, char** argv)
         }
         arcade::EndSelector();
       }
-      ImGui::SetItemTooltip("%s", Tr("The game window's size when it isn't fullscreen. How sharp "
+      describe(Tr("The game window's size when it isn't fullscreen. How sharp "
                                      "the game looks is the internal resolution, in Graphics."));
+    }
+    // The FPS counter over the game, hidden or in a corner (also in the
+    // in-game menu's Quick settings, to pick the corner with the HUD in sight).
+    {
+      const auto& counters = moderngekko::frontend::SupportedFpsCounters();
+      const moderngekko::frontend::FpsCounterOption* shown_counter = &counters.front();
+      for (const auto& option : counters)
+      {
+        if (fps_counter == option.value)
+          shown_counter = &option;
+      }
+      arcade::RowLine();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(Tr("FPS counter"));
+      ImGui::SameLine(display_list_x);
+      ImGui::SetNextItemWidth(-1.0f);
+      if (arcade::BeginSelector("##fps_counter", Tr(shown_counter->text)))
+      {
+        for (const auto& option : counters)
+        {
+          const bool selected = shown_counter == &option;
+          if (arcade::SelectorItem(Tr(option.text), selected) && !selected)
+          {
+            const std::string previous = fps_counter;
+            fps_counter = option.value;
+            std::string error;
+            if (!moderngekko::frontend::SaveConfig(user_directory,
+                                                   resolutions[resolution_index].text,
+                                                   fps_counter, selected_controller, &error))
+            {
+              fps_counter = previous;
+              std::lock_guard lock(dialog.mutex);
+              dialog.error = std::move(error);
+            }
+            else
+            {
+              config.fps_counter = fps_counter;
+            }
+          }
+          if (selected)
+            ImGui::SetItemDefaultFocus();
+        }
+        arcade::EndSelector();
+      }
+      describe(Tr("Frames per second and milliseconds per frame, small in a "
+                                     "corner. It costs the game next to nothing."));
     }
     ImGui::Spacing();
     const bool previous_fullscreen = fullscreen;
@@ -5299,7 +5893,7 @@ int main(int argc, char** argv)
     {
       config.fullscreen = fullscreen;
       config.resolution = resolutions[resolution_index].text;
-      config.show_fps_in_title = show_fps_in_title;
+      config.fps_counter = fps_counter;
       config.controller = selected_controller;
       std::string error;
       if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5308,30 +5902,6 @@ int main(int argc, char** argv)
         config.fullscreen = previous_fullscreen;
         std::lock_guard lock(dialog.mutex);
         dialog.error = std::move(error);
-      }
-    }
-    // Beside it when both fit the column, under it otherwise.
-    {
-      const float fps_width = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x +
-                              ImGui::CalcTextSize(Tr("Show FPS in window title")).x;
-      ImGui::SameLine(0.0f, 24.0f * scale);
-      if (ImGui::GetContentRegionAvail().x < fps_width)
-        ImGui::NewLine();
-    }
-    const bool previous_show_fps_in_title = show_fps_in_title;
-    if (arcade::Switch(Tr("Show FPS in window title"), &show_fps_in_title))
-    {
-      std::string error;
-      if (!moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
-                                             show_fps_in_title, selected_controller, &error))
-      {
-        show_fps_in_title = previous_show_fps_in_title;
-        std::lock_guard lock(dialog.mutex);
-        dialog.error = std::move(error);
-      }
-      else
-      {
-        config.show_fps_in_title = show_fps_in_title;
       }
     }
     EndSection();
@@ -5362,7 +5932,7 @@ int main(int argc, char** argv)
           const std::string previous = config.graphics_backend;
           config.graphics_backend = graphics_backends[i].value;
           config.resolution = resolutions[resolution_index].text;
-          config.show_fps_in_title = show_fps_in_title;
+          config.fps_counter = fps_counter;
           config.controller = selected_controller;
           std::string error;
           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5395,7 +5965,7 @@ int main(int argc, char** argv)
         {
           std::string error;
           if (moderngekko::frontend::SaveConfig(user_directory, resolutions[i].text,
-                                                show_fps_in_title, selected_controller, &error))
+                                                fps_counter, selected_controller, &error))
           {
             resolution_index = static_cast<int>(i);
             config.resolution = resolutions[i].text;
@@ -5409,6 +5979,12 @@ int main(int argc, char** argv)
       }
       arcade::EndSelector();
     }
+    // New players start at the lightest (FIRST_RUN_RESOLUTION, no effect):
+    // what raising them costs, and how to tell, when pointed at.
+    describe(Tr("SR-Source starts with its lightest settings, so it runs well on any PC. A "
+                                   "higher internal resolution or a visual effect looks better and asks more "
+                                   "of the graphics card: raise them while the game keeps 60 FPS (the "
+                                   "FPS counter, in Display, shows them)."));
     // What screenshots (F9, or the in-game menu's Take screenshot) are
     // taken at: the game is drawn at it just for them.
     const moderngekko::frontend::ScreenshotResolutionOption& shown_shot =
@@ -5428,7 +6004,7 @@ int main(int argc, char** argv)
           const std::string previous = config.screenshot_resolution;
           config.screenshot_resolution = option.value;
           config.resolution = resolutions[resolution_index].text;
-          config.show_fps_in_title = show_fps_in_title;
+          config.fps_counter = fps_counter;
           config.controller = selected_controller;
           std::string error;
           if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5443,7 +6019,7 @@ int main(int argc, char** argv)
       }
       arcade::EndSelector();
     }
-    ImGui::SetItemTooltip("%s", Tr("F9 or Take screenshot in the in-game menu. The game is drawn "
+    describe(Tr("F9 or Take screenshot in the in-game menu. The game is drawn "
                                    "at this resolution just for the picture, never below its "
                                    "own."));
     // The picture effect (also in the in-game menu's Quick settings). An
@@ -5468,7 +6044,7 @@ int main(int argc, char** argv)
           const std::string previous = config.effect;
           config.effect = effect.value;
           config.resolution = resolutions[resolution_index].text;
-          config.show_fps_in_title = show_fps_in_title;
+          config.fps_counter = fps_counter;
           config.controller = selected_controller;
           std::string error;
           if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5486,15 +6062,8 @@ int main(int argc, char** argv)
       }
       arcade::EndSelector();
     }
-    ImGui::SetItemTooltip("%s", Tr("Drawn over the game's picture. Light enough for integrated "
+    describe(Tr("Drawn over the game's picture. Light enough for integrated "
                                    "graphics."));
-    // New players start at the lightest (FIRST_RUN_RESOLUTION, no effect):
-    // what raising them costs, and how to tell.
-    ImGui::Spacing();
-    DimWrappedText(Tr("SR-Source starts with its lightest settings, so it runs well on any PC. A "
-                      "higher internal resolution or a visual effect looks better and asks more "
-                      "of the graphics card: raise them while the game keeps 60 FPS (the "
-                      "window's title shows them)."));
     EndSection();
     }
     if (settings_columns)
@@ -5513,7 +6082,7 @@ int main(int argc, char** argv)
           const std::string previous = config.cpu_core;
           config.cpu_core = cpu_cores[i].value;
           config.resolution = resolutions[resolution_index].text;
-          config.show_fps_in_title = show_fps_in_title;
+          config.fps_counter = fps_counter;
           config.controller = selected_controller;
           std::string error;
           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5533,10 +6102,9 @@ int main(int argc, char** argv)
       arcade::EndSelector();
     }
     // What the cores are, under the pointer, so the page fits the window.
-    ImGui::SetItemTooltip("%s\n%s",
-                          Tr("JIT64 is the validated full-speed mode. StaticRecomp runs the "
-                             "recompiled game code and is still being optimized."),
-                          Tr("Netplay: everyone plays with the host's CPU core."));
+    describe(std::string(Tr("JIT64 is the validated full-speed mode. StaticRecomp runs the "
+                                 "recompiled game code and is still being optimized.")) +
+             "\n" + Tr("Netplay: everyone plays with the host's CPU core."));
     if (!cpu_core_override.empty())
     {
       ImGui::PushTextWrapPos(0.0f);
@@ -5554,7 +6122,7 @@ int main(int argc, char** argv)
       if (DrawLanguageMenu(config.language, system_language, scale, true))
       {
         config.resolution = resolutions[resolution_index].text;
-        config.show_fps_in_title = show_fps_in_title;
+        config.fps_counter = fps_counter;
         config.controller = selected_controller;
         std::string error;
         if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5595,7 +6163,7 @@ int main(int argc, char** argv)
     if (ImGui::IsItemDeactivatedAfterEdit())
     {
       config.resolution = resolutions[resolution_index].text;
-      config.show_fps_in_title = show_fps_in_title;
+      config.fps_counter = fps_counter;
       config.controller = selected_controller;
       std::string error;
       if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5604,7 +6172,7 @@ int main(int argc, char** argv)
         dialog.error = std::move(error);
       }
     }
-    ImGui::SetItemTooltip("%s", Tr("Also in the in-game menu's Quick settings."));
+    describe(Tr("Also in the in-game menu's Quick settings."));
     if (has_music)
     {
       // The music of the launcher and the Netplay lobby: heard as it moves,
@@ -5621,7 +6189,7 @@ int main(int argc, char** argv)
       if (ImGui::IsItemDeactivatedAfterEdit())
       {
         config.resolution = resolutions[resolution_index].text;
-        config.show_fps_in_title = show_fps_in_title;
+        config.fps_counter = fps_counter;
         config.controller = selected_controller;
         std::string error;
         if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -5630,138 +6198,493 @@ int main(int argc, char** argv)
           dialog.error = std::move(error);
         }
       }
+      describe(Tr("The launcher's music and sounds, the Netplay lobby's music and the in-game "
+                  "menu's sounds."));
     }
     EndSection();
     }
     if (settings_columns)
       EndPageColumns();
+    // The strip: across the page, a little above the LT/RT dots, on the
+    // launcher's nearly black glass with its lime edge; room is kept under
+    // the rows so a page that scrolls can bring its last row above it.
+    ImGui::Dummy(ImVec2(0.0f, 88.0f * scale));
+    if (!settings_hint.empty())
+    {
+      const ImVec2 window_at = ImGui::GetWindowPos();
+      const float padding = ImGui::GetStyle().WindowPadding.x;
+      const float bottom = window_at.y + ImGui::GetWindowHeight() - 48.0f * scale;
+      arcade::DescriptionStrip(ImGui::GetWindowDrawList(), ImGui::GetFont(),
+                               ImGui::GetFontSize() * 0.9f, window_at.x + padding,
+                               window_at.x + ImGui::GetWindowWidth() - padding, bottom,
+                               settings_hint.c_str(), scale);
+    }
     }
       if (current_page == LauncherPage::Controls)
       {
-    DrawPageHeader(Tr("Controls"),
-                   Tr("Choose the controller to play with. The launcher writes its button "
-                      "mapping for you."),
-                   fonts.bold);
-    BeginSection("##controls_controller", Tr("CONTROLLER"));
+    // The title alone: what a row does shows on the row pointed at.
+    const ImVec2 controls_title_at = ImGui::GetCursorScreenPos();
+    const float controls_tabs_left =
+        controls_title_at.x +
+        arcade::TextSize(fonts.bold, 28.0f * scale, arcade::Capitals(Tr("Controls")).c_str()).x +
+        52.0f * scale;
+    arcade::PageTitle(Tr("Controls"), fonts.bold, scale);
+    ImGui::Spacing();
+    const double controls_now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
+    // The gamepad and the keyboard on two sub-pages (LT and RT, or their
+    // names after the title); a profile without a gamepad opens on the
+    // keyboard's.
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
-    const bool keyboard_only = controller_index < 0 && selected_controller == keyboard_device;
+    const std::vector<const char*> controls_subs = {Tr("Controller"), Tr("Keyboard")};
 #else
-    const bool keyboard_only = false;
+    const std::vector<const char*> controls_subs = {Tr("Controller")};
 #endif
-    // One row: the controller's state, the list and the button that writes a
-    // new profile for it (under the list when they don't all fit).
-    const float controller_row_y = ImGui::GetCursorPosY();
-    ImGui::SetCursorPosY(controller_row_y +
-                         std::max(0.0f, (ImGui::GetFrameHeight() - ImGui::GetTextLineHeight() -
-                                         6.0f * scale) *
-                                            0.5f));
-    if (controller_index >= 0)
-      DrawStatusPill(Tr("CONNECTED"), LAUNCHER_ACCENT, scale, false);
-    else if (keyboard_only)
-      DrawStatusPill(Tr("KEYBOARD ONLY"), LAUNCHER_ACCENT, scale, false);
-    else
-      DrawStatusPill(Tr("NOT DETECTED"), ImVec4(1.0f, 0.75f, 0.3f, 1.0f), scale, false);
-    ImGui::SameLine();
-    ImGui::SetCursorPosY(controller_row_y);
-    const char* replace_label = Tr(REPLACE_PROFILE_BUTTON);
-    const float replace_width =
-        ImGui::CalcTextSize(replace_label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-    const bool replace_beside = ImGui::GetContentRegionAvail().x - replace_width -
-                                    ImGui::GetStyle().ItemSpacing.x >=
-                                200.0f * scale;
-    ImGui::SetNextItemWidth(replace_beside ? -(replace_width + ImGui::GetStyle().ItemSpacing.x) :
-                                             -1.0f);
-    const char* controller_preview = controller_index >= 0
-                                         ? controllers[controller_index].label.c_str()
-                                     : keyboard_only ? Tr("Keyboard only")
-                                     : selected_controller.empty() ? Tr("No SDL gamepad detected")
-                                                                   : selected_controller.c_str();
-    if (ImGui::BeginCombo("##controller", controller_preview))
+    if (controls_opened)
     {
-      for (std::size_t i = 0; i < controllers.size(); ++i)
+      controls_opened = false;
+      const bool keys_first = controls_subs.size() > 1 && !controller_tester.gamepad &&
+                              controller_tester.has_key_sources;
+      ImGui::GetStateStorage()->SetInt(ImGui::GetID("##controls_sub"), keys_first ? 1 : 0);
+    }
+    bool controls_sub_changed = false;
+    const int controls_sub = arcade::SubPages(
+        "##controls_sub", controls_subs, fonts.bold, controls_tabs_left, controls_title_at.y,
+        scale, pad_moves && !fading && !popup_was_open && !input_capture.active,
+        &controls_sub_changed);
+    if (controls_sub_changed)
+    {
+      input_capture.active = false;
+      if (title_scene.SubPageSound())
+        music.PlayEffect(*title_scene.SubPageSound());
+    }
+    arcade::PageDots(static_cast<int>(controls_subs.size()), controls_sub, fonts.bold,
+                     ImGui::GetWindowPos().x + ImGui::GetWindowWidth() * 0.5f,
+                     ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - 20.0f * scale, scale);
+    const bool keys_page = controls_sub == 1;
+    const PadStyle controls_style = controller_tester.gamepad ?
+                                        PadStyleOf(SDL_GetGamepadType(controller_tester.gamepad)) :
+                                        PadStyle::Xbox;
+    // Where the page ends: above the dots and the glass's padding.
+    const float controls_bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() -
+                                  ImGui::GetStyle().WindowPadding.y - 30.0f * scale;
+    // The row pointed at: its buttons (or keys) are outlined on the drawing.
+    std::optional<std::size_t> marked_input;
+    if (input_capture.active)
+      marked_input = REMAP_ROWS[input_capture.row].input;
+    else if (controls_marked_row)
+      marked_input = REMAP_ROWS[*controls_marked_row].input;
+    controls_marked_row.reset();
+    const bool can_change =
+        controller_profile_exists && (keys_page || controller_tester.gamepad);
+    // A row's name in a message: its button, or the direction of the
+    // stick, the C-stick or the D-pad.
+    const auto row_name = [&](std::size_t index) -> std::string {
+      const RemapRow& row = REMAP_ROWS[index];
+      if (row.arrow < 1 || row.arrow > 4)
+        return row.label;
+      constexpr std::array<std::array<const char*, 4>, 3> names = {{
+          {MODERNGEKKO_UI_TEXT("Stick up"), MODERNGEKKO_UI_TEXT("Stick down"),
+           MODERNGEKKO_UI_TEXT("Stick left"), MODERNGEKKO_UI_TEXT("Stick right")},
+          {MODERNGEKKO_UI_TEXT("C-stick up"), MODERNGEKKO_UI_TEXT("C-stick down"),
+           MODERNGEKKO_UI_TEXT("C-stick left"), MODERNGEKKO_UI_TEXT("C-stick right")},
+          {MODERNGEKKO_UI_TEXT("D-pad up"), MODERNGEKKO_UI_TEXT("D-pad down"),
+           MODERNGEKKO_UI_TEXT("D-pad left"), MODERNGEKKO_UI_TEXT("D-pad right")},
+      }};
+      const std::size_t group = row.group >= 1 && row.group <= 3 ? row.group - 1 : 0;
+      return Tr(names[group][static_cast<std::size_t>(row.arrow - 1)]);
+    };
+    // One row of the list, the whole row one button: the emulated
+    // controller's button (for a direction, an arrow on a round stick top,
+    // yellow for the C-stick, or on a square for the D-pad), then what it
+    // answers to now. Chosen (A, Enter or a click),
+    // it waits for the new button or key; the row pointed at says so at its
+    // right end.
+    const auto remap_row = [&](std::size_t row_index, float width, float inputs_at) {
+      const RemapRow& row = REMAP_ROWS[row_index];
+      ImGui::PushID(static_cast<int>(row_index));
+      const float row_height = std::round(ImGui::GetFontSize() * 1.7f);
+      const float cap_height = std::round(ImGui::GetFontSize() * 1.15f);
+      const bool waiting = input_capture.active && input_capture.row == row_index;
+      const ImVec2 row_at = ImGui::GetCursorScreenPos();
+      const bool chosen =
+          ImGui::InvisibleButton("##row", ImVec2(width, row_height), ImGuiButtonFlags_EnableNav);
+      const bool lit = arcade::ItemLit();
+      if (lit)
+        controls_marked_row = row_index;
+      if (chosen && can_change)
       {
-        const bool selected = controller_index == static_cast<int>(i);
-        if (ImGui::Selectable(controllers[i].label.c_str(), selected))
+        if (waiting)
+          input_capture.active = false;
+        else
+          StartCapture(input_capture, row_index, keys_page, controller_tester.gamepad,
+                       controls_now);
+      }
+      const float row_right = row_at.x + width;
+      const float cy = row_at.y + row_height * 0.5f;
+      ImDrawList* row_list = ImGui::GetWindowDrawList();
+      ImFont* font = ImGui::GetFont();
+      const float font_size = ImGui::GetFontSize();
+      const float rounding = 8.0f * scale;
+      if (waiting)
+        row_list->AddRectFilled(row_at, ImVec2(row_right, row_at.y + row_height),
+                                arcade::Colour(arcade::CHART, 0.16f), rounding);
+      else if (lit)
+        row_list->AddRectFilled(row_at, ImVec2(row_right, row_at.y + row_height),
+                                arcade::Colour(arcade::WHITE, 0.07f), rounding);
+      if (waiting || lit)
+        row_list->AddRectFilled(ImVec2(row_at.x, row_at.y + row_height * 0.22f),
+                                ImVec2(row_at.x + 3.0f * scale, row_at.y + row_height * 0.78f),
+                                arcade::Colour(arcade::CHART), 1.5f * scale);
+      bool held = false;
+      for (const InputSource& source : controller_tester.bindings[row.input].sources)
+        held = held || (source.IsKey() == keys_page && IsSourceDown(controller_tester.gamepad, source));
+      const float name_x = row_at.x + 14.0f * scale;
+      if (row.arrow != 0)
+      {
+        const ImVec2 centre(name_x + cap_height * 0.5f, cy);
+        const bool bright = held || waiting;
+        const ImU32 fill = bright           ? arcade::Colour(arcade::CHART, 0.9f)
+                           : row.group == 2 ? C_STICK_YELLOW
+                                            : arcade::Colour(arcade::WHITE, 0.12f);
+        if (row.group == 3)
+          row_list->AddRectFilled(ImVec2(centre.x - cap_height * 0.45f, centre.y - cap_height * 0.45f),
+                                  ImVec2(centre.x + cap_height * 0.45f, centre.y + cap_height * 0.45f),
+                                  fill, 3.0f * scale);
+        else
+          row_list->AddCircleFilled(centre, cap_height * (row.group == 2 ? 0.42f : 0.5f), fill);
+        DrawArrowGlyph(row_list, centre, cap_height * 0.22f, row.arrow,
+                       bright || row.group == 2 ? arcade::Colour(arcade::DEEP) : IM_COL32_WHITE);
+      }
+      else
+      {
+        row_list->AddText(fonts.bold, font_size, ImVec2(name_x, std::floor(cy - font_size * 0.5f)),
+                          held || waiting ? arcade::Colour(arcade::CHART)
+                                          : ImGui::GetColorU32(ImGuiCol_Text),
+                          row.label);
+      }
+      // The right end: on the row pointed at, the button (or key) that
+      // changes it and CHANGE; while it waits, Esc and CANCEL (keys).
+      float right_used = 0.0f;
+      const auto right_hint = [&](const char* text, bool with_cancel_key) {
+        const float hint_size = font_size * 0.8f;
+        const ImVec2 extent = arcade::TextSize(fonts.bold, hint_size, text);
+        const float glyph = std::round(font_size * 1.0f);
+        const float x_text = row_right - 12.0f * scale - extent.x;
+        arcade::AddLeaningText(row_list, fonts.bold, hint_size,
+                               ImVec2(x_text, std::floor(cy - extent.y * 0.5f)),
+                               arcade::Colour(arcade::CHART), text, 0.14f);
+        // With the mouse, the word alone (a click does it).
+        const bool keys_hint = with_cancel_key || last_input == LastInput::Keyboard;
+        const bool pad_hint = !keys_hint && last_input == LastInput::Pad;
+        const char* key = with_cancel_key ? "Esc" : "Enter";
+        const float glyph_width = keys_hint ? KeyCapWidth(fonts.bold, glyph, key)
+                                  : pad_hint ? glyph
+                                             : 0.0f;
+        const ImVec2 glyph_at(x_text - (glyph_width > 0.0f ? 8.0f * scale : 0.0f) - glyph_width,
+                              cy - glyph * 0.5f);
+        if (keys_hint)
+          DrawKeyCap(row_list, fonts.bold, glyph_at, glyph, key);
+        else if (pad_hint)
+          DrawPadButton(row_list, fonts.bold, glyph_at, glyph, pad_style, PadButton::South);
+        right_used = row_right - glyph_at.x + 8.0f * scale;
+      };
+      if (waiting && input_capture.keyboard)
+        right_hint(Tr("CANCEL"), true);
+      else if (lit && !waiting && can_change)
+        right_hint(Tr("CHANGE"), false);
+      const float inputs_x = row_at.x + inputs_at;
+      const float room_end = row_right - std::max(right_used, 12.0f * scale);
+      const auto text_at = [&](float x, const std::string& text, ImU32 colour) {
+        const std::string fitted = FitTextToWidth(font, font_size, text, room_end - x);
+        row_list->AddText(font, font_size, ImVec2(x, std::floor(cy - font_size * 0.5f)), colour,
+                          fitted.c_str());
+      };
+      if (waiting)
+      {
+        const int seconds_left = std::max(
+            1, static_cast<int>(std::ceil(CAPTURE_SECONDS - (controls_now - input_capture.started))));
+        std::string text =
+            input_capture.keyboard ? std::string(Tr("Press the new key..."))
+                                   : Format(Tr("Press the new button... (%d)"), seconds_left);
+        if (!input_capture.refused.empty())
+          text = Format(Tr("%s can't be used. Press another key."), input_capture.refused.c_str());
+        text_at(inputs_x, text, arcade::Colour(arcade::CHART));
+      }
+      else if (controller_tester.bindings[row.input].custom)
+      {
+        text_at(inputs_x, Tr("edited by hand"), ImGui::GetColorU32(ImGuiCol_TextDisabled));
+      }
+      else
+      {
+        const std::vector<InputSource> sources = SourcesOfKind(controller_tester, row.input, keys_page);
+        if (sources.empty())
         {
-          if (controller_profile_exists)
+          text_at(inputs_x, Tr("not set"), ImGui::GetColorU32(ImGuiCol_TextDisabled));
+        }
+        else
+        {
+          // The inputs' pictures, then (for a gamepad's, other than a face
+          // button, whose picture says it) the first one's name, dimmer.
+          float x = inputs_x;
+          const float cap_y = std::floor(cy - cap_height * 0.5f);
+          for (std::size_t i = 0; i < sources.size() && i < 3; ++i)
+            x += DrawSourceCap(row_list, fonts.bold, ImVec2(x, cap_y), cap_height, controls_style,
+                               sources[i]) +
+                 6.0f * scale;
+          const bool named_by_picture = sources.front().button >= SDL_GAMEPAD_BUTTON_SOUTH &&
+                                        sources.front().button <= SDL_GAMEPAD_BUTTON_NORTH;
+          if (!keys_page && !named_by_picture && x < room_end - 30.0f * scale)
+            text_at(x + 4.0f * scale, SourceName(controller_tester.gamepad, sources.front()),
+                    ImGui::GetColorU32(ImGuiCol_TextDisabled));
+        }
+      }
+      ImGui::PopID();
+    };
+
+    const bool controls_columns = BeginPageColumns("##controls_columns", 0.54f);
+    {
+      // The drawing, with what it is above it: the gamepad the profile reads
+      // (another can be chosen; the buttons stay), or the keyboard.
+      ImGui::AlignTextToFramePadding();
+#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
+      const bool keyboard_only = controller_index < 0 && selected_controller == keyboard_device;
+#else
+      const bool keyboard_only = false;
+#endif
+      if (keys_page)
+        DrawStatusPill(Tr("KEYBOARD"), LAUNCHER_ACCENT, scale, false);
+      else if (controller_index >= 0)
+        DrawStatusPill(Tr("CONNECTED"), LAUNCHER_ACCENT, scale, false);
+      else if (keyboard_only)
+        DrawStatusPill(Tr("KEYBOARD ONLY"), LAUNCHER_ACCENT, scale, false);
+      else
+        DrawStatusPill(Tr("NOT DETECTED"), ImVec4(1.0f, 0.75f, 0.3f, 1.0f), scale, false);
+      if (!keys_page)
+      {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        const char* controller_preview =
+            controller_index >= 0 ? controllers[controller_index].label.c_str()
+            : keyboard_only       ? Tr("Keyboard only")
+            : selected_controller.empty() ? Tr("No SDL gamepad detected")
+                                          : selected_controller.c_str();
+        ImGui::BeginDisabled(controllers.empty() || input_capture.active);
+        if (arcade::BeginSelector("##controller", controller_preview))
+        {
+          for (std::size_t i = 0; i < controllers.size(); ++i)
           {
-            // Keep the profile's buttons and point them at the chosen pad.
-            if (!selected)
-              retarget_controller(static_cast<int>(i));
+            const bool selected = controller_index == static_cast<int>(i);
+            if (arcade::SelectorItem(controllers[i].label.c_str(), selected) && !selected)
+            {
+              // Keeps the profile's buttons and points them at this pad.
+              if (controller_profile_exists)
+                retarget_controller(static_cast<int>(i));
+              else
+                select_controller(static_cast<int>(i));
+            }
           }
+          arcade::EndSelector();
+        }
+        ImGui::EndDisabled();
+      }
+      // The drawing as big as the room under it allows, a line of text below.
+      const LauncherImage& art = keys_page ? keyboard_art
+                                 : UsesPlayStationArt(controller_tester.gamepad) ? playstation_art
+                                                                                 : pad_art;
+      const ImVec2 art_size = keys_page ? KEYBOARD_ART_SIZE : PAD_ART_SIZE;
+      const float column_width = ImGui::GetContentRegionAvail().x;
+      const float note_height = ImGui::GetTextLineHeightWithSpacing() * 1.6f;
+      const float top = ImGui::GetCursorScreenPos().y + 10.0f * scale;
+      const float room = controls_bottom - top - note_height;
+      const float art_width = std::floor(
+          std::max(60.0f * scale, std::min(column_width, room * art_size.x / art_size.y)));
+      const float art_height = art_width * art_size.y / art_size.x;
+      // In the middle of the room it has, across and down.
+      const ImVec2 art_at(ImGui::GetCursorScreenPos().x + std::floor((column_width - art_width) * 0.5f),
+                          std::floor(top + std::max(0.0f, room - art_height) * 0.5f));
+      if (art.texture)
+      {
+        if (keys_page)
+          DrawKeyboardArt(controller_tester, art, art_at, art_width, marked_input, fonts.bold,
+                          scale);
+        else
+          DrawPadArt(controller_tester, art, UsesPlayStationArt(controller_tester.gamepad),
+                     art_at, art_width, marked_input, scale);
+      }
+      ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, top + room));
+      // What the last change did (for a few seconds), or how the page works.
+      std::string note;
+      ImVec4 note_colour = ImGui::GetStyle().Colors[ImGuiCol_TextDisabled];
+      if (controls_now - controls_change_at < 6.0)
+      {
+        note = controls_change.Text();
+        note_colour = LAUNCHER_ACCENT;
+      }
+      else if (!controller_profile_exists)
+      {
+        note = Format(Tr("%s is created the first time you play."),
+                      std::string(CONTROLLER_PROFILE_NAME).c_str());
+      }
+      else if (!keys_page && !controller_tester.gamepad)
+      {
+        note = Tr("Connect the controller to change its buttons.");
+      }
+      else
+      {
+        note = keys_page ? Tr("Choose a row to change its key. Pressed keys light up.")
+                         : Tr("Choose a row to change its button. Pressed buttons light up.");
+      }
+      const std::string note_line = FitTextToWidth(ImGui::GetFont(), ImGui::GetFontSize() * 0.85f,
+                                                   note, column_width);
+      const float note_width =
+          ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize() * 0.85f, FLT_MAX, 0.0f,
+                                          note_line.c_str()).x;
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (column_width - note_width) * 0.5f));
+      ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.85f);
+      ImGui::TextColored(note_colour, "%s", note_line.c_str());
+      ImGui::PopFont();
+    }
+    if (controls_columns)
+      NextPageColumn();
+    {
+      // The list: the buttons, then the stick's, the C-stick's and the
+      // D-pad's directions; it scrolls when it doesn't fit. Under it, RESET
+      // TO DEFAULT.
+      const float list_width = ImGui::GetContentRegionAvail().x;
+      const float reset_height = std::round(ImGui::GetFrameHeight() * 0.8f);
+      const float list_height =
+          std::max(80.0f * scale, controls_bottom - ImGui::GetCursorScreenPos().y - reset_height -
+                                      ImGui::GetStyle().ItemSpacing.y * 2.0f);
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * scale);
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.0f * scale));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+      ImGui::BeginChild("##controls_list", ImVec2(list_width, list_height),
+                        ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
+      const float row_width = ImGui::GetContentRegionAvail().x;
+      float label_width = 0.0f;
+      for (const RemapRow& row : REMAP_ROWS)
+      {
+        if (row.group == 0)
+          label_width = std::max(label_width, fonts.bold->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX,
+                                                                         0.0f, row.label)
+                                                  .x);
+      }
+      const float inputs_at = 14.0f * scale + label_width + 26.0f * scale;
+      const auto heading = [&](const char* text) {
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.78f);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 14.0f * scale);
+        ImGui::TextDisabled("%s", text);
+        ImGui::PopFont();
+      };
+      // The buttons, then the stick, the C-stick and the D-pad, each under
+      // its heading.
+      constexpr std::array<const char*, 4> group_headings = {
+          nullptr, MODERNGEKKO_UI_TEXT("MOVEMENT"), MODERNGEKKO_UI_TEXT("C-STICK"),
+          MODERNGEKKO_UI_TEXT("D-PAD")};
+      for (int group = 0; group < static_cast<int>(group_headings.size()); ++group)
+      {
+        if (std::ranges::none_of(REMAP_ROWS, [&](const RemapRow& row) { return row.group == group; }))
+          continue;
+        if (group > 0)
+          ImGui::Spacing();
+        heading(group == 0 ? (keys_page ? Tr("KEYS") : Tr("BUTTONS"))
+                           : Tr(group_headings[static_cast<std::size_t>(group)]));
+        for (std::size_t row_index = 0; row_index < REMAP_ROWS.size(); ++row_index)
+        {
+          if (REMAP_ROWS[row_index].group == group)
+            remap_row(row_index, row_width, inputs_at);
+        }
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleVar(3);
+      // Back to the generated profile: one press asks, a second one (within
+      // three seconds) does it.
+      const bool reset_armed = controls_now < controls_reset_armed_until;
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 14.0f * scale);
+#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
+      ImGui::BeginDisabled(input_capture.active);
+#else
+      ImGui::BeginDisabled(input_capture.active || controller_index < 0);
+#endif
+      if (arcade::SlantButton("##controls_reset",
+                              reset_armed ? Tr("PRESS AGAIN TO RESET") : Tr("RESET TO DEFAULT"),
+                              fonts.bold, reset_height, scale, reset_armed))
+      {
+        if (!reset_armed)
+        {
+          controls_reset_armed_until = controls_now + 3.0;
+        }
+        else
+        {
+          controls_reset_armed_until = 0.0;
+          bool reset = false;
+#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
+          if (controller_index < 0)
+            reset = select_keyboard_only();
           else
+#endif
+            reset = select_controller(controller_index);
+          if (reset)
           {
-            controller_index = static_cast<int>(i);
-            selected_controller = controllers[i].device;
-            controller_status = {MODERNGEKKO_UI_TEXT("Ready to generate controller profile")};
+            controls_change = {MODERNGEKKO_UI_TEXT("Buttons back to default")};
+            controls_change_at = controls_now;
           }
         }
-        if (selected)
-          ImGui::SetItemDefaultFocus();
       }
-      ImGui::EndCombo();
+      ImGui::EndDisabled();
     }
-    if (replace_beside)
-      ImGui::SameLine();
+    if (controls_columns)
+      EndPageColumns();
+    // The wait after CHANGE: the button or key pressed goes into the profile.
+    if (input_capture.active)
+    {
+      moderngekko::frontend::controls::BindingTerm input;
+      InputSource source;
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
-    // Without a gamepad this writes the keyboard-only profile.
-    ImGui::BeginDisabled(false);
+      const std::string_view capture_keyboard = keyboard_device;
 #else
-    ImGui::BeginDisabled(controller_index < 0);
+      const std::string_view capture_keyboard;
 #endif
-    if (ImGui::Button(replace_label))
-    {
-#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
-      if (controller_index < 0)
-        select_keyboard_only();
-      else
-#endif
-        select_controller(controller_index);
+      const std::size_t row_index = input_capture.row;
+      if (PollCapture(input_capture, controller_tester.gamepad, capture_keyboard, controls_now,
+                      &input, &source) == CaptureEvent::Pressed)
+      {
+        const std::vector<moderngekko::frontend::controls::ButtonKeys> buttons =
+            RemapButtonKeys();
+        std::string error;
+        const auto changed = moderngekko::frontend::controls::ChangeButtonInFile(
+            controller_profile, CONTROLLER_PROFILE_SECTION, buttons, row_index, input, &error);
+        if (!changed)
+        {
+          std::lock_guard lock(dialog.mutex);
+          dialog.error = std::move(error);
+        }
+        else
+        {
+          const std::string name =
+              source.IsKey() ? std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(source.key)))
+                             : SourceName(controller_tester.gamepad, source);
+          if (changed->swapped)
+            controls_change = {MODERNGEKKO_UI_TEXT("%s and %s swapped"),
+                               row_name(row_index), row_name(*changed->swapped)};
+          else
+            controls_change = {MODERNGEKKO_UI_TEXT("%s now answers to %s"),
+                               row_name(row_index), name};
+          controls_change_at = controls_now;
+          std::cout << "controls: " << row_name(row_index) << " = "
+                    << moderngekko::frontend::controls::JoinBinding({input}) << '\n';
+          controller_tester.loaded = false;  // read again next frame
+        }
+      }
+      // A gamepad's button may still be held: it moves nothing until let go.
+      if (!input_capture.active)
+        pad_waits_for_release = true;
     }
-    ImGui::EndDisabled();
-    // What the last change did is in the footer, always in sight.
-    EndSection();
-    // The bottom of the page, which the tester's drawing grows down to.
-    const float page_bottom = ImGui::GetCursorScreenPos().y + ImGui::GetContentRegionAvail().y;
-    BeginSection("##controls_mapping", Tr("BUTTON MAPPING"));
-    // The heading's line, where the tester says how to use it while it tests
-    // the controller, and has Test buttons to start that again otherwise.
-    const TesterHintLine hint_line{ImGui::GetItemRectMin().y, ImGui::GetItemRectMax().x,
-                                   ImGui::GetCursorScreenPos().x +
-                                       ImGui::GetContentRegionAvail().x};
-    if (!controls_testing && controller_profile_exists)
-    {
-      const ImVec2 cursor = ImGui::GetCursorScreenPos();
-      const char* test_label = Tr("Test buttons");
-      ImGui::SetCursorScreenPos(ImVec2(hint_line.right - ImGui::CalcTextSize(test_label).x -
-                                           ImGui::GetStyle().FramePadding.x * 2.0f,
-                                       hint_line.top));
-      if (ImGui::SmallButton(test_label))
-        controls_testing = true;
-      ImGui::SetCursorScreenPos(cursor);
-    }
-    ImGui::PushTextWrapPos(0.0f);
-    if (controller_profile_exists)
-      ImGui::TextDisabled("%s", Format(Tr("Using %s from your user folder."),
-                                       std::string(CONTROLLER_PROFILE_NAME).c_str())
-                                    .c_str());
-    else
-      ImGui::TextDisabled("%s", Format(Tr("%s is created the first time you play."),
-                                       std::string(CONTROLLER_PROFILE_NAME).c_str())
-                                    .c_str());
-    ImGui::PopTextWrapPos();
-    // The tester starts on the line above, where it puts its tabs.
-    if (controller_profile_exists)
-      DrawControllerTester(controller_tester, controller_art, keyboard_art, fonts.bold, scale,
-                           page_bottom, hint_line, controls_testing);
-    EndSection();
     }
       if (current_page == LauncherPage::GameFiles)
       {
-    DrawPageHeader(Tr("Game Files"),
-                   Tr("Use your own copy of the game as an ISO, WBFS or RVZ image. It is "
-                      "extracted once and reused afterwards."),
-                   fonts.bold);
+    arcade::PageTitle(Tr("Game Files"), fonts.bold, scale);
+    ImGui::Spacing();
     // The game and its disc image on the left, the complete save on the
     // right when the build brings one.
 #ifdef MODERNGEKKO_REQUIRED_DISC_ID
@@ -5838,6 +6761,8 @@ int main(int argc, char** argv)
         SDL_ShowOpenFileDialog(FileDialogCallback, &dialog, window, filters,
                                static_cast<int>(std::size(filters)), documents.c_str(), false);
       }
+      ImGui::SetItemTooltip("%s", Tr("Use your own copy of the game as an ISO, WBFS or RVZ image. It is "
+                                     "extracted once and reused afterwards."));
       if (selected_image)
       {
         ImGui::SameLine();
@@ -6035,31 +6960,45 @@ int main(int argc, char** argv)
     }
       if (current_page == LauncherPage::Mods)
       {
-    DrawPageHeader(Tr("Mods & expansions"),
-                   Tr("Mods change the game or add to it when it starts, without touching your "
-                      "copy of it."),
-                   fonts.bold);
-    // What is installed on the left, what is planned on the right. A square
-    // or upright EXPANSIONS picture goes beside its text, so its column is
-    // the wider one.
-    const float mods_page_bottom =
-        ImGui::GetCursorScreenPos().y + ImGui::GetContentRegionAvail().y;
-    const bool mods_art_upright = mods_art.texture && mods_art.aspect >= 0.75f;
-    const bool mods_columns =
-        BeginPageColumns("##mods_columns", mods_art_upright ? 0.42f : 0.48f);
-    BeginSection("##mods_installed", Tr("INSTALLED MODS"));
-    ImGui::PushTextWrapPos(0.0f);
-    if (file_mods.empty() && installed_mods.empty())
-      ImGui::TextUnformatted(Tr("No mods installed yet."));
-    // File mods, by game, each with a switch: on, it is used the next time
-    // its game starts (config.ini's [Mods], saved at once).
+    // The title, and at the right of its line EXPANSIONS · PLANNED, which
+    // says what they will be while the mouse is on it.
+    arcade::PageTitle(Tr("Mods & expansions"), fonts.bold, scale);
+    ImGui::SameLine();
+    {
+      const std::string planned =
+          std::string(Tr("EXPANSIONS")) + "  \xC2\xB7  " + Tr("PLANNED");
+      DrawStatusPill(planned.c_str(), LAUNCHER_ACCENT, scale, true);
+      if (ImGui::BeginItemTooltip())
+      {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+        ImGui::TextUnformatted(Tr("Story campaigns, characters, tracks and more, made by the "
+                                  "community, without changing the original game files."));
+        ImGui::TextDisabled("%s", Tr("A long-term goal of the project."));
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+      }
+    }
+    // Two panes as tall as the page has left, so the page itself never
+    // scrolls (each pane does, inside): the list of mods on the left, the
+    // one chosen on the right, with its picture. Nothing in them is sized
+    // by what is under it, so nothing moves from one frame to the next.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 mods_area(ImGui::GetContentRegionAvail().x,
+                           std::max(1.0f, std::floor(ImGui::GetContentRegionAvail().y) - 1.0f));
+    const float panes_gap = std::round(22.0f * scale);
+    const float list_width = std::floor((mods_area.x - panes_gap) * 0.40f);
+    const float details_width = std::max(1.0f, mods_area.x - panes_gap - list_width);
+    const bool no_mods = file_mods.empty() && installed_mods.empty();
+
+    // On: it is used the next time its game starts (config.ini's [Mods],
+    // saved at once).
     const auto set_mod_on = [&](const std::string& id, bool on) {
       const std::vector<std::string> previous = config.mods;
       std::erase(config.mods, id);
       if (on)
         config.mods.push_back(id);
       config.resolution = resolutions[resolution_index].text;
-      config.show_fps_in_title = show_fps_in_title;
+      config.fps_counter = fps_counter;
       config.controller = selected_controller;
       std::string error;
       if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -6070,64 +7009,39 @@ int main(int argc, char** argv)
       }
       summary_stale = true;
     };
-    std::vector<std::string> mod_games;
-    for (const moderngekko::frontend::KnownGame& game : moderngekko::frontend::KnownGames())
-      mod_games.push_back(game.disc_id);
+
+    ImGui::BeginChild("##mods_list", ImVec2(list_width, mods_area.y), ImGuiChildFlags_NavFlattened,
+                      ImGuiWindowFlags_NoBackground);
+    BeginSection("##mods_installed", Tr("INSTALLED MODS"));
+    if (no_mods)
+    {
+      ImGui::PushTextWrapPos(0.0f);
+      ImGui::TextUnformatted(Tr("No mods installed yet."));
+      ImGui::TextDisabled("%s", Tr("Mods change the game or add to it when it starts, without "
+                                   "touching your copy of it."));
+      ImGui::PopTextWrapPos();
+    }
+    // Every file mod in one list, whichever game it is for (its description
+    // says): its name and its switch, the whole row the switch. The one the
+    // mouse or the controller is on shows on the right; it stays there,
+    // its name in green, when they leave the list.
+    const float switch_room = std::round(ImGui::GetFrameHeight() * 0.8f) * 1.9f + 14.0f * scale;
     for (const moderngekko::frontend::FileMod& mod : file_mods)
     {
-      if (std::ranges::find(mod_games, mod.game) == mod_games.end())
-        mod_games.push_back(mod.game);
-    }
-    for (const std::string& game_id : mod_games)
-    {
-      bool heading = false;
-      for (const moderngekko::frontend::FileMod& mod : file_mods)
-      {
-        if (mod.game != game_id)
-          continue;
-        if (!heading)
-        {
-          // The game's name, or its ID for a game this build doesn't play.
-          const auto& games = moderngekko::frontend::KnownGames();
-          const auto known =
-              std::ranges::find(games, game_id, &moderngekko::frontend::KnownGame::disc_id);
-          ImGui::Spacing();
-          ImGui::TextDisabled("%s", known != games.end() ? known->title.c_str() : game_id.c_str());
-          heading = true;
-        }
-        bool on = std::ranges::find(config.mods, mod.id) != config.mods.end();
-        if (arcade::Switch((mod.name + "##mod_" + mod.id).c_str(), &on))
-          set_mod_on(mod.id, on);
-        // One line per mod, its switch and name: the rest shows in a card
-        // while the mouse, or the controller's selection, is on it.
-        if (ImGui::BeginItemTooltip())
-        {
-          std::string details = mod.version;
-          if (!mod.author.empty())
-            details += (details.empty() ? "" : "  \xC2\xB7  ") + mod.author;
-          // A texture pack says so: it changes only what is drawn.
-          if (mod.has_textures)
-            details += std::string(details.empty() ? "" : "  \xC2\xB7  ") + Tr("Textures");
-          // And one with data patches: it changes values inside the game.
-          if (mod.has_patches)
-            details += std::string(details.empty() ? "" : "  \xC2\xB7  ") + Tr("Data patches");
-          ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
-          ImGui::PushFont(fonts.bold, 0.0f);
-          ImGui::TextUnformatted(mod.name.c_str());
-          ImGui::PopFont();
-          if (!details.empty())
-            ImGui::TextDisabled("%s", details.c_str());
-          if (!mod.description.empty())
-          {
-            ImGui::Spacing();
-            ImGui::TextUnformatted(mod.description.c_str());
-          }
-          ImGui::Spacing();
-          ImGui::TextDisabled("%s", moderngekko::frontend::PathText(mod.folder).c_str());
-          ImGui::PopTextWrapPos();
-          ImGui::EndTooltip();
-        }
-      }
+      bool on = std::ranges::find(config.mods, mod.id) != config.mods.end();
+      const bool chosen = mod.id == selected_mod;
+      const std::string label =
+          FitTextToWidth(ImGui::GetFont(), ImGui::GetFontSize(), mod.name,
+                         ImGui::GetContentRegionAvail().x - switch_room) +
+          "##mod_" + mod.id;
+      if (chosen)
+        ImGui::PushStyleColor(ImGuiCol_Text, arcade::CHART);
+      if (arcade::Switch(label.c_str(), &on))
+        set_mod_on(mod.id, on);
+      if (chosen)
+        ImGui::PopStyleColor();
+      if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+        selected_mod = mod.id;
     }
     // Code mods: always loaded, no switch.
     if (!installed_mods.empty())
@@ -6152,87 +7066,150 @@ int main(int argc, char** argv)
           Format(Tr("%s can't be used: %s"), problem.folder.c_str(), Tr(problem.why)));
       ImGui::PopStyleColor();
     }
-    ImGui::Spacing();
-    DimWrappedText(Tr("Each mod is a folder in this one, with a mod.ini and a files folder, a "
-                      "textures folder, a patches.ini or several of them; the README says how to "
-                      "make one. In Netplay, every player needs the same mods on, except texture "
-                      "packs."));
-    ImGui::TextUnformatted(moderngekko::frontend::PathText(user_directory / "Mods").c_str());
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
+    EndSection();
+    // The Mods folder (where it is shows on the button), and Refresh for a
+    // mod copied in while the page is open.
     if (ImGui::Button(Tr("Open folder")))
       OpenFolder(user_directory / "Mods");
+    ImGui::SetItemTooltip("%s", moderngekko::frontend::PathText(user_directory / "Mods").c_str());
     ImGui::SameLine();
-    // A mod copied in while the page is open shows after this.
     if (ImGui::Button(Tr("Refresh")))
       open_mods_page();
-    EndSection();
-    if (mods_columns)
-      NextPageColumn();
-    BeginSection("##mods_expansions", Tr("EXPANSIONS"));
-    ImGui::SameLine();
-    DrawStatusPill(Tr("PLANNED"), LAUNCHER_ACCENT, scale, true);
-    const char* expansions_text = Tr("Story campaigns, characters, tracks and more, made by the "
-                                     "community, without changing the original game files.");
-    const char* expansions_goal = Tr("A long-term goal of the project.");
-    if (mods_art_upright)
+    ImGui::EndChild();
+
+    ImGui::SameLine(0.0f, panes_gap);
+    ImGui::BeginChild("##mod_details", ImVec2(details_width, mods_area.y), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoBackground);
+    if (pad_scroll != 0.0f)
+      ImGui::SetScrollY(ImGui::GetScrollY() + pad_scroll);
+    // As wide as the pane less its scroll bar, whether it shows or not, so
+    // the text wraps the same either way.
+    const float details_inner = std::max(1.0f, std::floor(details_width - style.ScrollbarSize - 2.0f));
+    const moderngekko::frontend::FileMod* shown_mod = nullptr;
+    for (const moderngekko::frontend::FileMod& mod : file_mods)
     {
-      // Beside the text, as tall as the room left on the page allows (so it
-      // doesn't scroll) and at most 60% of the column wide.
-      const ImGuiStyle& style = ImGui::GetStyle();
-      const float width = ImGui::GetContentRegionAvail().x;
-      const float room = mods_page_bottom - ImGui::GetCursorScreenPos().y -
-                         style.WindowPadding.y * 0.75f - style.ItemSpacing.y * 2.0f;
-      const float art_width = std::floor(
-          std::clamp(room / mods_art.aspect, 100.0f * scale, width * 0.6f));
-      DrawLauncherBanner(mods_art, art_width);
-      ImGui::SameLine();
-      ImGui::BeginGroup();
-      ImGui::PushTextWrapPos(0.0f);
-      ImGui::TextUnformatted(expansions_text);
+      if (mod.id == selected_mod)
+        shown_mod = &mod;
+    }
+    if (!shown_mod && !file_mods.empty())
+    {
+      shown_mod = &file_mods.front();
+      selected_mod = shown_mod->id;
+    }
+    // The mod's picture (preview.png or .jpg in its folder), else the
+    // page's own (MODERNGEKKO_LAUNCHER_MODS_ART): as wide as the pane, at
+    // most half of its height.
+    const LauncherImage* picture = &mods_art;
+    if (shown_mod && !shown_mod->preview.empty())
+    {
+      std::error_code ec;
+      const auto date = fs::last_write_time(shown_mod->preview, ec).time_since_epoch().count();
+      const std::string key =
+          moderngekko::frontend::PathText(shown_mod->preview) + "|" + std::to_string(date);
+      auto [entry, added] = mod_pictures.try_emplace(key);
+      if (added)
+        entry->second = load_mod_picture(shown_mod->preview);
+      if (entry->second.texture)
+        picture = &entry->second;
+    }
+    if (picture->texture && picture->aspect > 0.0f)
+    {
+      float picture_width = details_inner;
+      float picture_height = std::floor(picture_width * picture->aspect);
+      const float tallest = std::floor(mods_area.y * 0.5f);
+      if (picture_height > tallest)
+      {
+        picture_height = tallest;
+        picture_width = std::floor(picture_height / picture->aspect);
+      }
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      ImGui::GetWindowDrawList()->AddImageRounded(
+          ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(picture->texture))),
+          at, ImVec2(at.x + picture_width, at.y + picture_height), ImVec2(0.0f, 0.0f),
+          ImVec2(1.0f, 1.0f), IM_COL32_WHITE, 10.0f * scale);
+      ImGui::Dummy(ImVec2(picture_width, picture_height));
+      ImGui::Dummy(ImVec2(0.0f, 4.0f * scale));
+    }
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + details_inner);
+    if (shown_mod)
+    {
+      const moderngekko::frontend::Language language =
+          moderngekko::frontend::ActiveLanguage().load();
+      // A text of mod.ini in the launcher's language, or else in English
+      // (also for Japanese the font can't draw, FontDrawsAll).
+      const auto in_language = [&](const std::string& english, const std::string& spanish,
+                                   const std::string& japanese) -> const std::string& {
+        if (language == moderngekko::frontend::Language::Spanish && !spanish.empty())
+          return spanish;
+        if (language == moderngekko::frontend::Language::Japanese && !japanese.empty() &&
+            FontDrawsAll(ImGui::GetFont(), japanese))
+          return japanese;
+        return english;
+      };
+      ImGui::PushFont(fonts.bold, style.FontSizeBase * 1.3f);
+      ImGui::TextUnformatted(shown_mod->name.c_str());
+      ImGui::PopFont();
+      // Its version, author and game, and what kind of changes it carries.
+      std::string details = shown_mod->version;
+      const auto add_detail = [&](const std::string& part) {
+        if (!part.empty())
+          details += (details.empty() ? "" : "  \xC2\xB7  ") + part;
+      };
+      add_detail(shown_mod->author);
+      const auto& games = moderngekko::frontend::KnownGames();
+      const auto known =
+          std::ranges::find(games, shown_mod->game, &moderngekko::frontend::KnownGame::disc_id);
+      add_detail(known != games.end() ? known->title : shown_mod->game);
+      if (shown_mod->has_textures)
+        add_detail(Tr("Textures"));
+      if (shown_mod->has_patches)
+        add_detail(Tr("Data patches"));
+      ImGui::TextDisabled("%s", details.c_str());
+      const std::string& description = in_language(
+          shown_mod->description, shown_mod->description_es, shown_mod->description_ja);
+      if (!description.empty())
+      {
+        ImGui::Spacing();
+        ImGui::TextUnformatted(description.c_str());
+      }
+      const std::string& changes =
+          in_language(shown_mod->changes, shown_mod->changes_es, shown_mod->changes_ja);
+      if (!changes.empty())
+      {
+        ImGui::Spacing();
+        ImGui::PushFont(nullptr, style.FontSizeBase * 0.78f);
+        ImGui::TextDisabled("%s", Tr("IN THIS VERSION"));
+        ImGui::PopFont();
+        ImGui::TextUnformatted(changes.c_str());
+      }
       ImGui::Spacing();
-      ImGui::TextDisabled("%s", expansions_goal);
-      ImGui::PopTextWrapPos();
-      ImGui::EndGroup();
+      if (!shown_mod->license.empty())
+        ImGui::TextDisabled("%s", Format(Tr("License: %s"), shown_mod->license.c_str()).c_str());
+      ImGui::TextDisabled("%s", moderngekko::frontend::PathText(shown_mod->folder).c_str());
     }
-    else if (mods_art.texture)
+    else if (no_mods)
     {
-      // As large as the column and the room above the text under it allow,
-      // so the page doesn't scroll.
-      const ImGuiStyle& style = ImGui::GetStyle();
-      const float width = ImGui::GetContentRegionAvail().x;
-      const float text_height =
-          ImGui::CalcTextSize(expansions_text, nullptr, false, width).y +
-          ImGui::CalcTextSize(expansions_goal, nullptr, false, width).y + style.ItemSpacing.y * 2.0f;
-      const float room = mods_page_bottom - ImGui::GetCursorScreenPos().y - text_height -
-                         style.WindowPadding.y * 0.75f - style.ItemSpacing.y * 3.0f;
-      const float art_width = std::floor(std::clamp(room / mods_art.aspect, 120.0f * scale, width));
-      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::floor((width - art_width) * 0.5f));
-      DrawLauncherBanner(mods_art, art_width);
-      ImGui::Spacing();
+      // How to add one: only while there are none.
+      DimWrappedText(Tr("Each mod is a folder in this one, with a mod.ini and a files folder, a "
+                        "textures folder, a patches.ini or several of them; the README says how to "
+                        "make one. In Netplay, every player needs the same mods on, except texture "
+                        "packs."));
+      ImGui::TextUnformatted(moderngekko::frontend::PathText(user_directory / "Mods").c_str());
     }
-    if (!mods_art_upright)
-    {
-      ImGui::PushTextWrapPos(0.0f);
-      ImGui::TextUnformatted(expansions_text);
-      ImGui::TextDisabled("%s", expansions_goal);
-      ImGui::PopTextWrapPos();
-    }
-    EndSection();
-    if (mods_columns)
-      EndPageColumns();
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
       }
       if (current_page == LauncherPage::Screenshots)
         show_screenshots();
       if (current_page == LauncherPage::Credits)
       {
 #if defined(MODERNGEKKO_FRONTEND_VERSION) && defined(MODERNGEKKO_UPDATE_REPOSITORY)
-        DrawCreditsPage(fonts.bold, [&] {
+        DrawCreditsPage(fonts.bold, credits_thanks, [&] {
           const bool previous = config.check_for_updates;
           if (!DrawVersionSection(update_check, config.check_for_updates, fonts.bold))
             return;
           config.resolution = resolutions[resolution_index].text;
-          config.show_fps_in_title = show_fps_in_title;
+          config.fps_counter = fps_counter;
           config.controller = selected_controller;
           std::string error;
           if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -6243,7 +7220,7 @@ int main(int argc, char** argv)
           }
         });
 #else
-        DrawCreditsPage(fonts.bold);
+        DrawCreditsPage(fonts.bold, credits_thanks);
 #endif
       }
     }
@@ -6253,6 +7230,11 @@ int main(int argc, char** argv)
     if (!scene_play)
       page_switch_on.Draw(ImGui::GetForegroundDrawList(), card_min, card_max, card_rounding,
                           frame_time, scale);
+    else
+      page_switch_off.Draw(ImGui::GetForegroundDrawList(), card_rounding, frame_time, scale);
+    last_card_min = card_min;
+    last_card_max = card_max;
+    last_page_on_glass = !scene_play;
     if (!footer_error.empty())
     {
       const float width = window_size.x - margin * 2.0f;
@@ -6271,6 +7253,73 @@ int main(int argc, char** argv)
       ImGui::Dummy(box);
       if (shown != footer_error)
         ImGui::SetItemTooltip("%s", footer_error.c_str());
+    }
+
+    // The music playing, small in the top left corner (Resources/title/
+    // music.txt): NOW PLAYING and its name on a flat nearly black pill, its
+    // name running right to left through a window, like a ticker. Only on
+    // PLAY, over the scene: it fades out (0.25 s) while a page is open, and
+    // back in on PLAY.
+    {
+      const bool wanted = scene_play && has_music && config.music_volume > 0 &&
+                          !credits_thanks.music.empty();
+      const float step = static_cast<float>(
+          std::clamp(frame_time - now_playing_at, 0.0, 0.1) / 0.25);
+      now_playing_at = frame_time;
+      now_playing_shown = std::clamp(now_playing_shown + (wanted ? step : -step), 0.0f, 1.0f);
+    }
+    if (now_playing_shown > 0.0f && !credits_thanks.music.empty())
+    {
+      const float alpha = now_playing_shown * now_playing_shown * (3.0f - 2.0f * now_playing_shown);
+      const std::string label = Tr("NOW PLAYING");
+      const float label_size = std::round(11.5f * scale);
+      const float text_size = std::round(13.0f * scale);
+      const ImVec2 label_extent = arcade::TextSize(fonts.bold, label_size, label.c_str());
+      const ImVec2 text_extent =
+          arcade::TextSize(ImGui::GetFont(), text_size, credits_thanks.music.c_str());
+      const float pad = 11.0f * scale;
+      const float gap = 8.0f * scale;
+      const float height = std::round(24.0f * scale);
+      // The name's window, 190 wide (scaled).
+      const float box = std::round(190.0f * scale);
+      const ImVec2 at(std::round(window_origin.x + margin * 0.6f),
+                      std::round(window_origin.y + margin * 0.6f));
+      const float width = pad + label_extent.x + gap + box + pad;
+      window_list->AddRectFilled(at, ImVec2(at.x + width, at.y + height),
+                                 arcade::Colour(arcade::INK, 0.78f * alpha), height * 0.5f);
+      window_list->AddText(fonts.bold, label_size,
+                           ImVec2(at.x + pad, std::floor(at.y + (height - label_extent.y) * 0.5f)),
+                           arcade::Colour(arcade::CHART, alpha), label.c_str());
+      const float box_x = at.x + pad + label_extent.x + gap;
+      const float text_y = std::floor(at.y + (height - text_extent.y) * 0.5f);
+      const ImU32 text_colour = arcade::Colour(arcade::WHITE, 0.92f * alpha);
+      {
+        // Right to left at 32 pixels a second (scaled), one copy after
+        // another with a gap, so it never stops; its ends fade into the pill.
+        const float spacing = std::round(36.0f * scale);
+        const float lap = text_extent.x + spacing;
+        const float offset =
+            std::fmod(static_cast<float>(frame_time) * 32.0f * scale, lap);
+        window_list->PushClipRect(ImVec2(box_x, at.y), ImVec2(box_x + box, at.y + height), true);
+        const int first_vertex = window_list->VtxBuffer.Size;
+        for (float x = box_x - offset; x < box_x + box; x += lap)
+          window_list->AddText(ImGui::GetFont(), text_size, ImVec2(std::floor(x), text_y),
+                               text_colour, credits_thanks.music.c_str());
+        // The letters fade out over the window's last 14 pixels (scaled) at
+        // each end.
+        const float fade = 14.0f * scale;
+        for (int i = first_vertex; i < window_list->VtxBuffer.Size; ++i)
+        {
+          ImDrawVert& vertex = window_list->VtxBuffer[i];
+          const float edge = std::clamp(
+              std::min(vertex.pos.x - box_x, box_x + box - vertex.pos.x) / fade, 0.0f, 1.0f);
+          const ImU32 vertex_alpha = (vertex.col >> IM_COL32_A_SHIFT) & 0xFF;
+          vertex.col = (vertex.col & ~IM_COL32_A_MASK) |
+                       (static_cast<ImU32>(static_cast<float>(vertex_alpha) * edge + 0.5f)
+                        << IM_COL32_A_SHIFT);
+        }
+        window_list->PopClipRect();
+      }
     }
 
 #if defined(MODERNGEKKO_FRONTEND_VERSION) && defined(MODERNGEKKO_UPDATE_REPOSITORY)
@@ -6296,9 +7345,9 @@ int main(int argc, char** argv)
     }
 #endif
 
-    // While testing the controller, or looking at a screenshot, what the
-    // buttons do: a small glass chip in the bottom right corner.
-    if (testing_controls || viewer_was_open)
+    // While the Controls page waits for a key, or looking at a screenshot,
+    // what the buttons do: a small glass chip in the bottom right corner.
+    if (capturing_input || viewer_was_open)
     {
       const bool keys_shown = last_input == LastInput::Keyboard;
       std::vector<FooterHint> hints;
@@ -6307,16 +7356,13 @@ int main(int argc, char** argv)
       if (keys_shown ||
           (last_input == LastInput::Pad && (io.BackendFlags & ImGuiBackendFlags_HasGamepad)))
       {
-        if (testing_controls)
-          hints = keys_shown ? std::vector<FooterHint>{{PadButton::East, std::nullopt,
-                                                         Tr("Stop testing"), {escape}}}
-                             : std::vector<FooterHint>{{PadButton::East, std::nullopt,
-                                                         Tr("Hold to stop testing"), {}}};
-        else if (current_page == LauncherPage::Controls && controller_profile_exists &&
-                 !popup_was_open)
-          hints = {{PadButton::North, std::nullopt, Tr("Test buttons"), {}},
-                   {PadButton::South, std::nullopt, Tr("Accept"), {enter}},
-                   {PadButton::East, std::nullopt, Tr("Go back"), {escape}}};
+        // Waiting for a key: Escape cancels (any of the gamepad's buttons
+        // would be taken as the new one, so none is shown).
+        if (capturing_input)
+        {
+          if (keys_shown)
+            hints = {{PadButton::East, std::nullopt, Tr("Cancel"), {escape}}};
+        }
         else if (viewer_was_open)
           hints = {{PadButton::LeftShoulder, PadButton::RightShoulder, Tr("Newer / older"),
                     {{"", -1}, {"", 1}}},
@@ -6334,8 +7380,10 @@ int main(int argc, char** argv)
         const float right = window_origin.x + window_size.x - margin - 12.0f * scale;
         const float hints_width = DrawFooterHints(hints, pad_style, keys_shown, fonts.bold,
                                                   ImVec2(0.0f, 0.0f), right, false);
-        const ImVec2 line_min(right - hints_width,
-                              window_origin.y + window_size.y - 24.0f * scale - line_height);
+        // Above the bar of pages.
+        const ImVec2 line_min(right - hints_width, window_origin.y + window_size.y -
+                                                       arcade::CarouselHeight(scale) -
+                                                       16.0f * scale - line_height);
         arcade::Glass(window_list, ImVec2(line_min.x - 12.0f * scale, line_min.y - 7.0f * scale),
                       ImVec2(right + 12.0f * scale, line_min.y + line_height + 7.0f * scale),
                       (line_height + 14.0f * scale) * 0.5f, scale, 0.6f);
@@ -6343,8 +7391,8 @@ int main(int argc, char** argv)
       }
     }
 
-    // The carousel of pages. B (or Escape) comes back to it, on the page
-    // shown; up goes into the page.
+    // The bar of pages. B (or Escape) comes back to it, on the page shown; up
+    // goes into the page.
     {
       std::vector<const char*> tab_labels;
       int shown_tab = 0;
@@ -6357,19 +7405,15 @@ int main(int argc, char** argv)
       const bool tab_keys = last_input == LastInput::Keyboard ||
                             (io.BackendFlags & ImGuiBackendFlags_HasGamepad) == 0;
       bool tabs_focused = false;
-      const int tab = arcade::Carousel(tab_labels, shown_tab, fonts.bold,
-                                       window_origin.x + window_size.x * 0.5f,
-                                       window_origin.y + window_size.y - 6.0f * scale, scale,
-                                       pad_style, tab_keys, focus_sidebar, &tabs_focused);
+      const int tab = arcade::Carousel(tab_labels, shown_tab, fonts.bold, window_origin.x,
+                                       window_origin.x + window_size.x,
+                                       window_origin.y + window_size.y, scale, pad_style,
+                                       tab_keys, focus_sidebar, &tabs_focused);
       focus_sidebar = false;
       if (tab >= 0)
       {
         const LauncherPage page = LAUNCHER_PAGES[static_cast<std::size_t>(tab)].first;
         go_to_page(page);
-        // Choosing Controls tests the controller, even when the page is
-        // already shown (reached with LB or RB).
-        if (page == LauncherPage::Controls)
-          controls_testing = true;
       }
       sidebar_was_focused = tabs_focused;
     }
@@ -6523,19 +7567,89 @@ int main(int argc, char** argv)
                          splash_credit);
     }
 
+    // A window over the pages that closed this frame (a popup, a selector's
+    // list) switches off like an old TV where it was, instead of vanishing.
+    // The unseen list of a selector's step (far off the window) doesn't count.
+    {
+      const ImGuiContext& context = *ImGui::GetCurrentContext();
+      const ImGuiWindow* top = nullptr;
+      bool last_still_open = false;
+      for (const ImGuiPopupData& popup : context.OpenPopupStack)
+      {
+        if (!popup.Window || !popup.Window->Active || popup.Window->Pos.x < -5000.0f)
+          continue;
+        top = popup.Window;
+        last_still_open = last_still_open || popup.Window->ID == last_popup_id;
+      }
+      const double popup_now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
+      if (last_popup_id != 0 && !last_still_open)
+      {
+        popup_switch_off.Start(popup_now, last_popup_min, last_popup_max);
+        // A window closing sounds (Resources/title/close.wav); a selector's
+        // list, closing as a value is chosen, doesn't.
+        if (!last_popup_was_list && title_scene.CloseSound())
+          music.PlayEffect(*title_scene.CloseSound());
+      }
+      last_popup_id = top ? top->ID : 0;
+      last_popup_was_list = top && std::string_view(top->Name).starts_with("##Combo");
+      if (top)
+      {
+        last_popup_min = top->Pos;
+        last_popup_max = ImVec2(top->Pos.x + top->Size.x, top->Pos.y + top->Size.y);
+      }
+      popup_switch_off.Draw(ImGui::GetForegroundDrawList(), 14.0f * scale, popup_now, scale);
+    }
     ImGui::Render();
-    // The scene blurred for the pages' glass, before drawing to the window.
+    const Uint64 stats_draw_start = SDL_GetTicksNS();
+    const double draw_now = static_cast<double>(SDL_GetTicksNS()) / 1e9;
+    const std::optional<moderngekko::frontend::ui::launch_motion::Frame> launching =
+        transition.Launch(draw_now);
+    // The whole interface (not the black or the flash over it) coming in
+    // after the title screen, or going as the launch starts: every vertex,
+    // whatever colours it was drawn with.
     if (has_title)
-      title_scene.UpdateBlur(renderer, static_cast<double>(SDL_GetTicksNS()) / 1e9);
+    {
+      const float interface_alpha =
+          title_intro.Pages(draw_now) * (launching ? launching->pages : 1.0f);
+      if (interface_alpha < 1.0f)
+        FadeDrawData(ImGui::GetDrawData(), interface_alpha, ImGui::GetForegroundDrawList());
+    }
     SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
     SDL_SetRenderDrawColor(renderer, 4, 9, 5, 255);  // ImGuiCol_WindowBg of the theme
     SDL_RenderClear(renderer);
-    if (has_title)
-      title_scene.Render(renderer, static_cast<double>(SDL_GetTicksNS()) / 1e9, 1.0f);
+    if (has_title && launching)
+      title_scene.RenderLaunch(renderer, draw_now, *launching);
+    else if (has_title)
+      title_scene.Render(renderer, draw_now, title_intro.Move(draw_now));
     else
-      RenderBackground(renderer, background, static_cast<double>(SDL_GetTicksNS()) / 1e9);
+      RenderBackground(renderer, background, draw_now);
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+    const Uint64 stats_present_start = SDL_GetTicksNS();
     SDL_RenderPresent(renderer);
+    if (print_stats)
+    {
+      const Uint64 stats_end = SDL_GetTicksNS();
+      ++frame_stats.frames;
+      frame_stats.blur += stats_interface_start - stats_blur_start;
+      frame_stats.interface += stats_draw_start - stats_interface_start;
+      frame_stats.draw += stats_present_start - stats_draw_start;
+      frame_stats.present += stats_end - stats_present_start;
+      if (stats_end - frame_stats.since >= 5'000'000'000ULL && frame_stats.frames > 0)
+      {
+        const double frames = static_cast<double>(frame_stats.frames);
+        const double seconds = static_cast<double>(stats_end - frame_stats.since) / 1e9;
+        const auto ms = [&](Uint64 total) {
+          return static_cast<double>(total) / 1e6 / frames;
+        };
+        std::cout << std::fixed << std::setprecision(2) << "launcher stats: "
+                  << frames / seconds << " fps; per frame, ms: blur " << ms(frame_stats.blur)
+                  << ", interface " << ms(frame_stats.interface) << ", drawing "
+                  << ms(frame_stats.draw) << ", present " << ms(frame_stats.present) << '\n'
+                  << std::defaultfloat;
+        frame_stats = FrameStats{};
+        frame_stats.since = stats_end;
+      }
+    }
 
     // PLAY, Host or Join was chosen this frame: the game starts, and the
     // launcher waits for it from the next frame (start_game).
@@ -6543,19 +7657,69 @@ int main(int argc, char** argv)
     {
       if (extraction_thread.joinable())
         extraction_thread.join();
-      // The loading screen shows the game's logo, as the game selection
+      // The loading screen shows the title screen's logo, the same for every
+      // game, on a soft light (its black would be lost on the black screen);
+      // without a title screen, the game's logo as the game selection
       // screen has it.
       loading_logo = {};
-      if (moderngekko::frontend::PlaysSeveralGames() && current_metadata &&
-          game_select.Load(renderer, game_select_folder,
-                           ImGui::GetMainViewport()->Size.y *
-                               ImGui::GetIO().DisplayFramebufferScale.y))
+      const LauncherImage& title_logo = title_scene.Logo();
+      const TitleScene::SceneLogo scene_logo = title_scene.LaunchLogo();
+      if (has_title && scene_logo.texture && scene_logo.aspect > 0.0f)
+      {
+        // The scene's logo, which the launch animation rushes at (no
+        // tagline under it).
+        const ImVec2 view = ImGui::GetMainViewport()->Size;
+        SDL_SetTextureAlphaModFloat(scene_logo.texture, 1.0f);
+        loading_logo.texture =
+            static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(scene_logo.texture));
+        loading_logo.width = std::min(view.x * 0.46f, view.y * 0.36f / scene_logo.aspect);
+        loading_logo.height = loading_logo.width * scene_logo.aspect;
+        loading_logo.uv_min = scene_logo.uv_min;
+        loading_logo.uv_max = scene_logo.uv_max;
+        loading_logo.backlight = true;
+      }
+      else if (has_title && title_logo.texture && title_logo.aspect > 0.0f)
+      {
+        const ImVec2 view = ImGui::GetMainViewport()->Size;
+        const ImVec2 uv_min = title_logo.content_min;
+        const ImVec2 uv_max = title_logo.content_max;
+        const float shown_aspect = title_logo.aspect * (uv_max.y - uv_min.y) /
+                                   std::max(0.001f, uv_max.x - uv_min.x);
+        loading_logo.texture =
+            static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(title_logo.texture));
+        loading_logo.width = std::min(view.x * 0.46f, view.y * 0.36f / shown_aspect);
+        loading_logo.height = loading_logo.width * shown_aspect;
+        loading_logo.uv_min = uv_min;
+        loading_logo.uv_max = uv_max;
+        loading_logo.backlight = true;
+      }
+      else if (moderngekko::frontend::PlaysSeveralGames() && current_metadata &&
+               game_select.Load(renderer, game_select_folder,
+                                ImGui::GetMainViewport()->Size.y *
+                                    ImGui::GetIO().DisplayFramebufferScale.y))
       {
         loading_logo = game_select.LogoFor(current_metadata.metadata->disc_id,
                                            ImGui::GetMainViewport()->Size.y);
       }
+      // Resources/title/launch.wav as the game starts, then loading-game.wav
+      // over and over (from a little before launch.wav ends) until the game
+      // shows, and nothing else.
+      if (has_title)
+      {
+        double loop_after = 0.0;
+        if (const moderngekko::frontend::SoundEffect* launch = title_scene.LaunchSound())
+        {
+          music.PlayEffect(*launch);
+          loop_after = std::max(0.0, moderngekko::frontend::SoundSeconds(*launch) - 0.75);
+        }
+        if (const moderngekko::frontend::SoundEffect* loading = title_scene.GameLoadingSound())
+          music.PlayLoop(*loading, loop_after);
+      }
       if (!start_game(launch_mode, launch_from_black))
+      {
         result = 1;
+        music.StopLoop(0.2);
+      }
       launch_mode = LaunchMode::None;
       launch_from_black = false;
       done = false;
@@ -6571,10 +7735,11 @@ int main(int argc, char** argv)
   ImGui::DestroyContext();
   if (controller_tester.gamepad)
     SDL_CloseGamepad(controller_tester.gamepad);
-  if (controller_art.texture)
-    SDL_DestroyTexture(controller_art.texture);
-  if (keyboard_art.texture)
-    SDL_DestroyTexture(keyboard_art.texture);
+  for (const LauncherImage* art : {&pad_art, &playstation_art, &keyboard_art})
+  {
+    if (art->texture)
+      SDL_DestroyTexture(art->texture);
+  }
   if (banner.texture)
     SDL_DestroyTexture(banner.texture);
   layered_banner.Unload();
