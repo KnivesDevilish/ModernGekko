@@ -1312,6 +1312,21 @@ if(BUILD_TESTING)
     target_compile_features(moderngekko_launcher_sound_test PRIVATE cxx_std_23)
     add_test(NAME moderngekko.launcher_sound COMMAND moderngekko_launcher_sound_test)
 
+    add_executable(moderngekko_lobby_avatars_test
+        tests/lobby_avatars_test.cpp)
+    target_include_directories(moderngekko_lobby_avatars_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+    target_compile_features(moderngekko_lobby_avatars_test PRIVATE cxx_std_23)
+    add_test(NAME moderngekko.lobby_avatars COMMAND moderngekko_lobby_avatars_test)
+
+    # Header-only: a Netplay room's spectators, turns and rules.
+    add_executable(moderngekko_lobby_room_test
+        tests/lobby_room_test.cpp)
+    target_include_directories(moderngekko_lobby_room_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+    target_compile_features(moderngekko_lobby_room_test PRIVATE cxx_std_23)
+    add_test(NAME moderngekko.lobby_room COMMAND moderngekko_lobby_room_test)
+
     find_package(Threads REQUIRED)
     add_executable(moderngekko_launcher_preview_video_test
         tests/launcher_preview_video_test.cpp

@@ -4,9 +4,13 @@
 #include "launcher_banner.hpp"
 #include "launcher_handoff.hpp"
 #include "launcher_music.hpp"
+#include "launcher_sound.hpp"
 #include "launcher_text.hpp"
 #include "launcher_title.hpp"
 #include "launcher_ui.hpp"
+#include "lobby_avatars.hpp"
+#include "lobby_room.hpp"
+#include "lobby_stickers.hpp"
 #include "netplay_address.hpp"
 #include "netplay_compatibility.hpp"
 #include "netplay_lobby_ui.hpp"
@@ -37,6 +41,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -196,6 +202,10 @@ std::vector<ControllerOption> EnumerateControllers() {
   return result;
 }
 
+// What the lobby plays a sound for (LobbyWindow::Play): someone joining or
+// leaving, getting ready or not, and a chat message from someone else.
+enum class LobbySound { Joined, Left, Ready, NotReady, Chat };
+
 class SessionUI final : public NetPlay::NetPlayUI {
 public:
   explicit SessionUI(std::shared_ptr<UICommon::GameFile> game)
@@ -278,23 +288,139 @@ public:
   void Update() override {}
 
   // A chat message from another player ("name[id]: message"), shown as
-  // "name: message"; or a note from Dolphin.
+  // "name: message" with their avatar, and an eye when they were watching;
+  // or a note from Dolphin. Hidden messages (an avatar, a sticker, the
+  // host's rules) are kept, not shown as words.
   void AppendChat(const std::string &msg) override {
-    std::string line = msg;
-    const std::size_t colon = line.find("]: ");
-    const std::size_t open = line.rfind('[', colon);
-    if (colon != std::string::npos && open != std::string::npos && open < colon &&
-        std::all_of(line.begin() + static_cast<std::ptrdiff_t>(open) + 1,
-                    line.begin() + static_cast<std::ptrdiff_t>(colon),
-                    [](char c) { return c >= '0' && c <= '9'; }))
-      line.erase(open, colon + 1 - open);
-    AddChat({std::move(line), false, false});
+    // Who wrote it (lobby_room.hpp): the room's players, as they are now.
+    NetPlay::NetPlayClient *client = nullptr;
+    {
+      std::lock_guard lock(m_mutex);
+      client = m_client;
+    }
+    std::vector<NetPlay::Player> players;
+    if (client)
+      players = client->GetPlayersSnapshot();
+    std::vector<RoomPlayer> room;
+    for (const NetPlay::Player &player : players)
+      room.push_back({player.pid, player.name});
+    const std::optional<ChatSender> sender = FindChatSender(msg, room);
+    const auto writer =
+        sender ? std::ranges::find(players, static_cast<NetPlay::PlayerId>(sender->pid),
+                                   &NetPlay::Player::pid)
+               : players.end();
+    if (writer == players.end()) {
+      // A hidden message before the lobby knew the room says nothing.
+      if (msg.find('\x1F') != std::string::npos)
+        return;
+      AddChat({msg, false, false, {}, {}, ui::LobbyClockSeconds(), false});
+      QueueSound(LobbySound::Chat);
+      return;
+    }
+    const NetPlay::PlayerId pid = writer->pid;
+    const bool spectator = writer->controller_count == 0;
+    const std::string_view said = sender->message;
+    // With the host's rule on, a player in a seat doesn't hear spectators.
+    const bool heard = !spectator || !Rules().spectator_chat_private ||
+                       !client || client->GetAssignedControllerCount() == 0;
+    if (IsRulesMessage(said)) {
+      // Only the host's count.
+      if (const std::optional<RoomRules> rules = RulesFromMessage(said);
+          rules && writer->IsHost()) {
+        std::lock_guard lock(m_mutex);
+        m_rules = *rules;
+      }
+      return;
+    }
+    if (IsStickerMessage(said)) {
+      // A sticker: shown under the sender's name, one per half second
+      // from each player at most.
+      const std::optional<std::string> sticker = StickerFromMessage(said);
+      if (!sticker)
+        return;
+      const auto now = std::chrono::steady_clock::now();
+      {
+        std::lock_guard lock(m_mutex);
+        auto &last = m_last_sticker[pid];
+        if (now - last < std::chrono::milliseconds(500))
+          return;
+        last = now;
+      }
+      AddChat({writer->name + ":", false, false, AvatarOf(pid), *sticker,
+               ui::LobbyClockSeconds(), spectator});
+      if (heard)
+        QueueSound(LobbySound::Chat);
+      return;
+    }
+    if (IsAvatarMessage(said)) {
+      if (const std::optional<std::string> avatar = AvatarFromMessage(said)) {
+        std::lock_guard lock(m_mutex);
+        if (avatar->empty())
+          m_player_avatars.erase(pid);
+        else
+          m_player_avatars[pid] = *avatar;
+      }
+      return;
+    }
+    AddChat({writer->name + ": " + std::string(said), false, false, AvatarOf(pid), {},
+             ui::LobbyClockSeconds(), spectator});
+    if (heard)
+      QueueSound(LobbySound::Chat);
   }
 
-  // A message this player sent (Dolphin doesn't send it back).
-  void AddOwnChat(const std::string &name, const std::string &message) {
-    AddChat({name + ": " + message, true, false});
+  // A message this player sent (Dolphin doesn't send it back); spectator:
+  // this player was watching.
+  void AddOwnChat(const std::string &name, const std::string &message,
+                  const std::string &avatar, bool spectator) {
+    AddChat({name + ": " + message, true, false, avatar, {}, ui::LobbyClockSeconds(),
+             spectator});
   }
+  // A sticker this player sent.
+  void AddOwnSticker(const std::string &name, const std::string &sticker,
+                     const std::string &avatar, bool spectator) {
+    AddChat({name + ":", true, false, avatar, sticker, ui::LobbyClockSeconds(), spectator});
+  }
+  // Something that happened in the room, such as a player going to watch.
+  void AddEvent(const std::string &line) {
+    AddChat({line, false, true, {}, {}, ui::LobbyClockSeconds(), false});
+  }
+
+  // The host's rules, as it last told the room (the host sets its own).
+  RoomRules Rules() {
+    std::lock_guard lock(m_mutex);
+    return m_rules;
+  }
+  void SetRules(const RoomRules &rules) {
+    std::lock_guard lock(m_mutex);
+    m_rules = rules;
+  }
+  // Someone joined: the host tells the room its rules again, for them.
+  bool TakeRulesRequest() { return m_rules_requested.exchange(false); }
+
+  // For the turns: whether each player was in a seat, and since when
+  // (LobbyClockSeconds), kept from one lobby to the next. The lobby's thread
+  // only.
+  std::unordered_map<NetPlay::PlayerId, std::pair<bool, double>> &SeatedSince() {
+    return m_seated_since;
+  }
+
+  // Another player's avatar, as they last told the room; empty for none.
+  std::string AvatarOf(NetPlay::PlayerId pid) {
+    std::lock_guard lock(m_mutex);
+    const auto found = m_player_avatars.find(pid);
+    return found == m_player_avatars.end() ? std::string() : found->second;
+  }
+  // Forgets the avatars of players no longer in the room (an id can be
+  // given again to someone else).
+  void KeepAvatarsOf(const std::vector<NetPlay::Player> &players) {
+    std::lock_guard lock(m_mutex);
+    std::erase_if(m_player_avatars, [&](const auto &entry) {
+      return std::ranges::find(players, entry.first, &NetPlay::Player::pid) ==
+             players.end();
+    });
+  }
+  // Someone joined: everyone tells the room their avatar again, for them.
+  bool TakeAvatarRequest() { return m_avatar_requested.exchange(false); }
 
   std::vector<ui::LobbyChatLine> Chat() {
     std::lock_guard lock(m_mutex);
@@ -321,7 +447,10 @@ public:
       std::lock_guard lock(m_mutex);
       m_status = line;
     }
-    AddChat({line, false, true});
+    AddChat({line, false, true, {}, {}, ui::LobbyClockSeconds(), false});
+    QueueSound(LobbySound::Joined);
+    m_avatar_requested = true;
+    m_rules_requested = true;
   }
 
   void OnPlayerDisconnect(const std::string &player) override {
@@ -330,7 +459,15 @@ public:
       std::lock_guard lock(m_mutex);
       m_status = line;
     }
-    AddChat({line, false, true});
+    AddChat({line, false, true, {}, {}, ui::LobbyClockSeconds(), false});
+    QueueSound(LobbySound::Left);
+  }
+
+  // The sounds for what happened on the netplay thread since the last call,
+  // for the lobby's window to play.
+  std::vector<LobbySound> TakeSounds() {
+    std::lock_guard lock(m_mutex);
+    return std::exchange(m_sounds, {});
   }
 
   void OnPadBufferChanged(u32 buffer) override { m_buffer_size = buffer; }
@@ -463,6 +600,22 @@ private:
   // The chat, the last CHAT_LINES lines.
   static constexpr std::size_t CHAT_LINES = 100;
   std::vector<ui::LobbyChatLine> m_chat;
+  // Sounds not played yet (TakeSounds); a few at most.
+  std::vector<LobbySound> m_sounds;
+  // The other players' avatars, by player id, and whether to send ours.
+  std::unordered_map<NetPlay::PlayerId, std::string> m_player_avatars;
+  // When each player's last sticker came.
+  std::unordered_map<NetPlay::PlayerId, std::chrono::steady_clock::time_point> m_last_sticker;
+  std::atomic<bool> m_avatar_requested{false};
+  // The host's rules, and whether to tell them again.
+  RoomRules m_rules;
+  std::atomic<bool> m_rules_requested{false};
+  std::unordered_map<NetPlay::PlayerId, std::pair<bool, double>> m_seated_since;
+  void QueueSound(LobbySound sound) {
+    std::lock_guard lock(m_mutex);
+    if (m_sounds.size() < 8)
+      m_sounds.push_back(sound);
+  }
   void AddChat(ui::LobbyChatLine line) {
     std::lock_guard lock(m_mutex);
     m_chat.push_back(std::move(line));
@@ -556,8 +709,9 @@ void LogHostAddresses(const std::vector<LobbyAddress> &addresses,
 
 class LobbyWindow {
 public:
-  // music_volume is config.ini's, 0 (off) to 100.
-  bool Open(WindowSystem window_system, int music_volume) {
+  // music_volume is config.ini's, 0 (off) to 100. fullscreen: Start in
+  // fullscreen, as the game: the lobby fills the screen too.
+  bool Open(WindowSystem window_system, int music_volume, bool fullscreen) {
 #if defined(__linux__)
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER,
                 window_system == WindowSystem::Wayland ? "wayland" : "x11");
@@ -577,6 +731,17 @@ public:
                          fs::exists(resources / "title" / LOBBY_SCENE);
     int width = static_cast<int>((layered ? 1200 : 1000) * m_scale);
     int height = static_cast<int>((layered ? 675 : 640) * m_scale);
+    // Fullscreen: the lobby as its window has it, made larger to fill the
+    // screen.
+    if (fullscreen) {
+      SDL_Rect bounds{};
+      if (SDL_GetDisplayBounds(display, &bounds) && width > 0 && height > 0) {
+        const float zoom = std::min(static_cast<float>(bounds.w) / static_cast<float>(width),
+                                    static_cast<float>(bounds.h) / static_cast<float>(height));
+        if (zoom > 1.0f)
+          m_scale *= zoom;
+      }
+    }
     SDL_Rect usable{};
     if (SDL_GetDisplayUsableBounds(display, &usable) && usable.w > 0 &&
         usable.h > 0) {
@@ -585,8 +750,10 @@ public:
     }
     TellLauncherWindowOpening();
     // Hidden until the launcher's loading screen has gone (ShowWhenLauncherGone).
-    m_window = SDL_CreateWindow(LOBBY_WINDOW_TITLE, width, height,
-                                SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+    m_window = SDL_CreateWindow(
+        LOBBY_WINDOW_TITLE, width, height,
+        SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
+            (fullscreen ? SDL_WINDOW_FULLSCREEN : SDL_WindowFlags{0}));
     if (!m_window)
       return false;
     ui::SetWindowIcon(m_window, ExecutableDirectory());
@@ -608,6 +775,40 @@ public:
     ImGui::GetStyle().FontScaleDpi = m_scale;
     const fs::path release_directory = ExecutableDirectory();
     m_fonts = ui::LoadInterfaceFont(release_directory, 18.0f);
+    // The countdown's numbers: the game selection screen's face (the first
+    // .ttf or .otf in Resources/game-select, Teko in SR-Source), as in the
+    // in-game menu; bold without one.
+    {
+      std::error_code error;
+      std::vector<fs::path> faces;
+      for (const auto &entry : fs::directory_iterator(
+               release_directory / "Resources" / "game-select", error)) {
+        std::string extension = text::PathText(entry.path().extension());
+        for (char &c : extension)
+          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (entry.is_regular_file(error) && (extension == ".ttf" || extension == ".otf"))
+          faces.push_back(entry.path());
+      }
+      std::sort(faces.begin(), faces.end());
+      if (!faces.empty())
+        m_digits = io.Fonts->AddFontFromFileTTF(text::PathText(faces.front()).c_str(), 18.0f);
+    }
+    // The lobby's sounds: the launcher's (a missing one is just silent), and
+    // the countdown's beeps, made here.
+    const fs::path sounds = release_directory / "Resources";
+    m_sounds.joined = LoadSoundEffect(sounds / "game-select" / "open.wav");
+    m_sounds.left = LoadSoundEffect(sounds / "game-select" / "back.wav");
+    m_sounds.ready = LoadSoundEffect(sounds / "game-select" / "choose-right.wav");
+    m_sounds.not_ready = LoadSoundEffect(sounds / "game-select" / "choose-left.wav");
+    m_sounds.chat = LoadSoundEffect(sounds / "title" / "page.wav");
+    m_sounds.beep = Beep(880.0, 0.22);
+    m_sounds.go = Beep(1318.5, 0.6, true);
+    // The avatars to choose from (none without the list).
+    {
+      std::ifstream avatars(release_directory / "Resources" / "title" / "avatars.txt");
+      if (avatars)
+        m_avatars = ParseLobbyAvatars(avatars);
+    }
     ImGui_ImplSDL3_InitForSDLRenderer(m_window, m_renderer);
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     ImGui_ImplSDLRenderer3_Init(m_renderer);
@@ -656,6 +857,37 @@ public:
 
   float Scale() const { return m_scale; }
   ImFont *Bold() const { return m_fonts.bold; }
+  // The countdown's numbers' face; none without one (DrawLobbyCountdown
+  // then uses bold).
+  ImFont *Digits() const { return m_digits; }
+
+  // Over the lobby's music, at its volume (none at 0, or without music).
+  void Play(LobbySound sound) {
+    const std::shared_ptr<const SoundEffect> *effect = nullptr;
+    switch (sound) {
+    case LobbySound::Joined:
+      effect = &m_sounds.joined;
+      break;
+    case LobbySound::Left:
+      effect = &m_sounds.left;
+      break;
+    case LobbySound::Ready:
+      effect = &m_sounds.ready;
+      break;
+    case LobbySound::NotReady:
+      effect = &m_sounds.not_ready;
+      break;
+    case LobbySound::Chat:
+      effect = &m_sounds.chat;
+      break;
+    }
+    if (effect && *effect)
+      m_music.PlayEffect(**effect);
+  }
+  const std::vector<LobbyAvatar> &Avatars() const { return m_avatars; }
+
+  // A countdown beep; go: GO's.
+  void PlayBeep(bool go) { m_music.PlayEffect(go ? m_sounds.go : m_sounds.beep); }
   const LauncherImage &Art() const { return m_art; }
   // The logo the lobby's title shows, with the title screen's scene; none
   // without it.
@@ -685,6 +917,7 @@ public:
       SDL_DestroyTexture(m_background.texture);
     m_background = {};
     m_fonts = {};
+    m_digits = nullptr;
     SDL_DestroyRenderer(m_renderer);
     SDL_DestroyWindow(m_window);
     SDL_Quit();
@@ -742,15 +975,22 @@ private:
   ui::LayeredBanner m_layers;
   LauncherImage m_background;
   MusicPlayer m_music{LOBBY_APP_NAME};
+  ImFont *m_digits = nullptr;
+  std::vector<LobbyAvatar> m_avatars;
+  struct Sounds {
+    std::shared_ptr<const SoundEffect> joined, left, ready, not_ready, chat;
+    SoundEffect beep, go;
+  } m_sounds;
   bool m_open = false;
 };
 
 // A controller ticked or unticked in the lobby: the generated controller
-// profile and config.ini follow, and the server learns the new count.
+// profile and config.ini follow, and the server learns the new count (not
+// while watching: the controllers are for when the player races).
 void ToggleController(const ControllerOption &controller,
                       RuntimeConfig &runtime_config,
                       ConfigResult &frontend_config, NetplayOptions &options,
-                      NetPlay::NetPlayClient &client) {
+                      NetPlay::NetPlayClient &client, bool watching) {
   const bool selected =
       !std::ranges::contains(options.controllers, controller.device);
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
@@ -769,19 +1009,22 @@ void ToggleController(const ControllerOption &controller,
   std::string error;
   if (GenerateControllerConfig(runtime_config.user_directory,
                                options.controllers, &error) &&
-      SaveConfig(runtime_config.user_directory, frontend_config, &error)) {
+      SaveConfig(runtime_config.user_directory, frontend_config, &error) &&
+      !watching) {
     client.SetLocalControllerCount(static_cast<u8>(options.controllers.size()));
     client.SetReady(false);
   }
 }
 
-bool RunLobbyWindow(RuntimeConfig &runtime_config,
+// The lobby, in `window`, until the match starts (true: the window stays,
+// on GO, for RunNetplayLobby to close as the game's opens) or the player
+// leaves (false).
+bool RunLobbyWindow(LobbyWindow &window, RuntimeConfig &runtime_config,
                     ConfigResult &frontend_config, NetplayOptions &options,
                     SessionUI &ui, NetPlay::NetPlayClient &client,
                     NetPlay::NetPlayServer *server) {
-  LobbyWindow window;
   if (!window.Open(runtime_config.window_system,
-                   frontend_config.music_volume))
+                   frontend_config.music_volume, frontend_config.fullscreen))
     return false;
 
   std::vector<ControllerOption> available = EnumerateControllers();
@@ -797,6 +1040,29 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
   }
   LobbyState lobby_state;
   auto last_refresh = std::chrono::steady_clock::now();
+  // The race countdown, from when the server says the match starts (every
+  // player hears it then); the game starts when it is over. Meanwhile the
+  // lobby takes no clicks.
+  std::optional<std::chrono::steady_clock::time_point> countdown_from;
+  int countdown_heard = 4;
+  bool game_started = false;
+  // Who was ready the frame before, to hear it change.
+  std::unordered_map<NetPlay::PlayerId, bool> was_ready;
+  // This player's avatar, if the list has it; told to the room as the lobby
+  // opens, when it changes and when someone joins.
+  if (!FindLobbyAvatar(window.Avatars(), frontend_config.netplay_avatar))
+    frontend_config.netplay_avatar.clear();
+  bool avatar_told = false;
+  // Host: the room's rules (lobby_room.hpp), kept from one lobby to the next
+  // (SessionUI::Rules), told as the lobby opens, when they change and when
+  // someone joins.
+  RoomRules rules = ui.Rules();
+  bool rules_told = false;
+  // Who was in a seat the frame before, to tell the chat when someone goes
+  // to watch or takes a seat; since when is kept for the turns
+  // (SessionUI::SeatedSince), across matches.
+  std::unordered_map<NetPlay::PlayerId, bool> was_seated;
+  auto &seated_since = ui.SeatedSince();
   bool running = true;
   while (running) {
     if (!window.Frame())
@@ -837,21 +1103,84 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
         server->SetPadMapping(seats);
     }
 
-    if (ui.TakeStartRequest()) {
-      client.StartGame(text::PathText(runtime_config.game_root) + "/sys/main.dol");
-      // StartGame turns on an emulated Wii Remote for every seat. The seats
-      // play on GameCube ports here, so the Wii Remotes go back off on every
-      // machine alike (the current-run layer outranks netplay's settings).
-      if (GAMECUBE_PORTS) {
-        for (int i = 0; i < 4; ++i)
-          Config::SetCurrent(Config::GetInfoForWiimoteSource(i),
-                             WiimoteSource::None);
+    for (const LobbySound sound : ui.TakeSounds())
+      window.Play(sound);
+    ui.KeepAvatarsOf(players);
+    if ((!avatar_told || ui.TakeAvatarRequest()) && !window.Avatars().empty()) {
+      if (!frontend_config.netplay_avatar.empty())
+        client.SendChatMessage(AvatarMessage(frontend_config.netplay_avatar));
+      avatar_told = true;
+    }
+    if ((!rules_told || ui.TakeRulesRequest()) && server) {
+      ui.SetRules(rules);
+      client.SendChatMessage(RulesMessage(rules));
+      rules_told = true;
+    }
+
+    // Seats and spectators: the chat says who moved, and the host keeps
+    // since when each one races or watches.
+    const double clock = ui::LobbyClockSeconds();
+    for (const NetPlay::Player &player : players) {
+      const bool seated = player.controller_count > 0;
+      const auto before = was_seated.find(player.pid);
+      if (before != was_seated.end() && before->second != seated)
+        ui.AddEvent(Format(seated ? Tr("%s takes a seat") : Tr("%s goes to watch"),
+                           player.name.c_str()));
+      auto &since = seated_since[player.pid];
+      if (since.second == 0.0 || since.first != seated)
+        since = {seated, clock};
+    }
+    was_seated.clear();
+    for (const NetPlay::Player &player : players)
+      was_seated[player.pid] = player.controller_count > 0;
+    std::erase_if(seated_since, [&](const auto &entry) {
+      return !was_seated.contains(entry.first);
+    });
+    std::vector<TurnMember> members;
+    for (const NetPlay::Player &player : players) {
+      members.push_back(
+          {player.pid, player.controller_count,
+           player.game_status == NetPlay::SyncIdentifierComparison::SameGame,
+           seated_since[player.pid].second});
+    }
+    if (!countdown_from) {
+      for (const NetPlay::Player &player : players) {
+        const auto before = was_ready.find(player.pid);
+        if (before != was_ready.end() && before->second != player.ready)
+          window.Play(player.ready ? LobbySound::Ready : LobbySound::NotReady);
+      }
+    }
+    was_ready.clear();
+    for (const NetPlay::Player &player : players)
+      was_ready[player.pid] = player.ready;
+
+    if (ui.TakeStartRequest() && !countdown_from)
+      countdown_from = now;
+    double countdown_elapsed = 0.0;
+    if (countdown_from) {
+      countdown_elapsed =
+          std::chrono::duration<double>(now - *countdown_from).count();
+      const int step = ui::CountdownStep(countdown_elapsed);
+      if (step >= 0 && step != countdown_heard) {
+        window.PlayBeep(step == 0);
+        countdown_heard = step;
+      }
+      if (step < 0 && !game_started) {
+        game_started = true;
+        client.StartGame(text::PathText(runtime_config.game_root) + "/sys/main.dol");
+        // StartGame turns on an emulated Wii Remote for every seat. The seats
+        // play on GameCube ports here, so the Wii Remotes go back off on every
+        // machine alike (the current-run layer outranks netplay's settings).
+        if (GAMECUBE_PORTS) {
+          for (int i = 0; i < 4; ++i)
+            Config::SetCurrent(Config::GetInfoForWiimoteSource(i),
+                               WiimoteSource::None);
+        }
       }
     }
     auto boot_data = ui.TakeBootData();
     if (boot_data) {
       detail::SetBootSessionData(std::move(boot_data));
-      window.Close();
       return true;
     }
 
@@ -877,6 +1206,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
     const auto seat_of = [&](const NetPlay::Player &player) {
       LobbySeat seat;
       seat.taken = true;
+      seat.pid = player.pid;
       seat.name = player.name;
       seat.ping = player.ping;
       seat.ready = player.ready;
@@ -886,6 +1216,7 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
           player.game_status == NetPlay::SyncIdentifierComparison::Unknown;
       seat.you = client.IsLocalPlayer(player.pid);
       seat.host = player.IsHost();
+      seat.avatar = seat.you ? frontend_config.netplay_avatar : ui.AvatarOf(player.pid);
       return seat;
     };
     for (std::size_t i = 0; i < view.seats.size() && i < wiimote_mapping.size();
@@ -897,14 +1228,27 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
     }
     for (const NetPlay::Player &player : players) {
       if (!std::ranges::contains(wiimote_mapping, player.pid))
-        view.without_seat.push_back(seat_of(player));
+        view.spectators.push_back(seat_of(player));
     }
+    view.free_seats = static_cast<std::size_t>(
+        std::ranges::count(wiimote_mapping, NetPlay::PlayerId{0}));
     view.gamecube_ports = GAMECUBE_PORTS;
+    const auto local_player =
+        std::ranges::find_if(players, [&](const NetPlay::Player &player) {
+          return client.IsLocalPlayer(player.pid);
+        });
+    // A spectator holds no seat: its controllers are for when it races.
+    const bool watching =
+        local_player != players.end() && local_player->controller_count == 0;
+    view.watching = watching;
+    view.your_pid = local_player != players.end() ? local_player->pid : 0;
+    view.can_take_turns = server && !NextTurn(members).Empty();
+    view.spectator_chat_private = ui.Rules().spectator_chat_private;
     std::size_t total_assigned = 0;
     for (const NetPlay::Player &player : players)
       total_assigned += player.controller_count;
     const std::size_t local_limit =
-        std::min<std::size_t>(4, assigned + 4 - total_assigned);
+        watching ? 4 : std::min<std::size_t>(4, assigned + 4 - total_assigned);
     for (const ControllerOption &controller : available) {
       const bool selected =
           std::ranges::contains(options.controllers, controller.device);
@@ -912,34 +1256,79 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
           {controller.label, selected,
            selected || options.controllers.size() < local_limit});
     }
-    const auto local_player =
-        std::ranges::find_if(players, [&](const NetPlay::Player &player) {
-          return client.IsLocalPlayer(player.pid);
-        });
     view.local_ready = local_player != players.end() && local_player->ready;
     view.can_start = server && server->CanStart();
     view.status = ui.Status();
     view.error = ui.Error();
     view.chat = ui.Chat();
+    view.avatars = window.Avatars();
+    view.your_avatar = frontend_config.netplay_avatar;
+    view.your_name = local_player != players.end() ? local_player->name
+                                                   : frontend_config.netplay_nickname;
 
-    const LobbyActions actions =
+    LobbyActions actions =
         DrawLobby(view, lobby_state, window.Art(), window.Bold(),
                   window.Scale(), window.HasBackground(),
-                  window.HasLayeredBackground(), window.Logo());
+                  window.HasLayeredBackground(), window.Logo(), window.Digits());
+    if (countdown_from) {
+      ui::DrawLobbyCountdown(ImGui::GetForegroundDrawList(),
+                             ImGui::GetIO().DisplaySize, countdown_elapsed,
+                             window.Digits(), window.Bold(), window.Scale());
+      actions = {};
+    }
     if (actions.toggled_controller >= 0 &&
         static_cast<std::size_t>(actions.toggled_controller) < available.size())
       ToggleController(available[actions.toggled_controller], runtime_config,
-                       frontend_config, options, client);
+                       frontend_config, options, client, watching);
     if (actions.toggle_ready)
       client.SetReady(!view.local_ready);
+    if (actions.avatar && *actions.avatar != frontend_config.netplay_avatar) {
+      // Kept in config.ini, and told to the room ("" tells it none).
+      frontend_config.netplay_avatar = *actions.avatar;
+      std::string ignored;
+      SaveConfig(runtime_config.user_directory, frontend_config, &ignored);
+      client.SendChatMessage(AvatarMessage(frontend_config.netplay_avatar));
+    }
+    if (!actions.sticker.empty() && ValidSticker(actions.sticker)) {
+      client.SendChatMessage(StickerMessage(actions.sticker));
+      ui.AddOwnSticker(local_player != players.end() ? local_player->name
+                                                     : std::string(Tr("You")),
+                       actions.sticker, frontend_config.netplay_avatar, watching);
+    }
     if (!actions.chat.empty()) {
       client.SendChatMessage(actions.chat);
       ui.AddOwnChat(local_player != players.end() ? local_player->name
                                                   : std::string(Tr("You")),
-                    actions.chat);
+                    actions.chat, frontend_config.netplay_avatar, watching);
+    }
+    // To watch, or to a seat: this computer asks for its own (all its
+    // controllers to race); the host moves another player (one seat).
+    if (actions.move) {
+      const auto pid = static_cast<NetPlay::PlayerId>(actions.move->pid);
+      const u8 seats = static_cast<u8>(options.controllers.size());
+      if (client.IsLocalPlayer(pid))
+        client.SetLocalControllerCount(actions.move->race ? seats : 0);
+      else if (server)
+        client.SetControllerCountFor(pid, actions.move->race ? 1 : 0);
+    }
+    // The next turn (lobby_room.hpp): the seats are freed first.
+    if (actions.next_turn && server) {
+      const TurnChange change = NextTurn(members);
+      for (const unsigned pid : change.to_watch)
+        client.SetControllerCountFor(static_cast<NetPlay::PlayerId>(pid), 0);
+      for (const unsigned pid : change.to_race)
+        client.SetControllerCountFor(static_cast<NetPlay::PlayerId>(pid), 1);
+    }
+    if (actions.spectator_chat_private && server) {
+      rules.spectator_chat_private = *actions.spectator_chat_private;
+      ui.SetRules(rules);
+      client.SendChatMessage(RulesMessage(rules));
     }
     if (actions.start && server)
       server->RequestStartGame();
+    // LEAVE, or the host's CLOSE ROOM: as closing the window.
+    if (actions.leave)
+      running = false;
     window.Present();
 
     if (ui.ConnectionLost())
@@ -1073,6 +1462,8 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
       UICommon::Shutdown();
       return static_cast<int>(NetplayExitCode::Failed);
     }
+    // Up to eight in the room: past the four seats, they watch.
+    server->SetMaxPlayers(ROOM_PEOPLE);
     server->SetHostInputAuthority(false);
     server->SetAdaptiveBuffer(options.buffer == "auto");
     if (options.buffer != "auto")
@@ -1169,12 +1560,23 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
   int result = 0;
   bool remain = true;
   while (remain) {
-    const bool boot = RunLobbyWindow(runtime_config, frontend_config, options,
-                                     ui, *client, server.get());
+    LobbyWindow window;
+    const bool boot = RunLobbyWindow(window, runtime_config, frontend_config,
+                                     options, ui, *client, server.get());
     if (!boot)
       break;
 
-    auto created = Runtime::Create(runtime_config);
+    // The lobby stays, on GO, until the game's window opens, so nothing of
+    // the desktop shows between the two (in fullscreen above all).
+    RuntimeConfig game_config = runtime_config;
+    game_config.window_opening = [&window,
+                                  opening = runtime_config.window_opening] {
+      window.Close();
+      if (opening)
+        opening();
+    };
+    auto created = Runtime::Create(game_config);
+    window.Close();
     if (!created) {
       result = 1;
       break;

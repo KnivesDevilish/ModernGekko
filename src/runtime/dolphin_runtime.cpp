@@ -1165,6 +1165,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
                     *impl->config.graphics.internal_resolution_scale);
   Config::SetBase(Config::GFX_ENHANCE_POST_SHADER,
                   impl->config.graphics.post_processing_shader);
+  Config::SetBase(Config::GFX_VSYNC, impl->config.graphics.vsync);
   Config::SetBase(Config::GFX_SHADER_CACHE, true);
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
                   ShaderCompilationMode::AsynchronousUberShaders);

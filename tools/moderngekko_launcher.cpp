@@ -3907,6 +3907,11 @@ int main(int argc, char** argv)
     // Over other windows (over the game's while it opens), and since when.
     bool on_top = false;
     double on_top_since = 0.0;
+    // Fullscreen for the loading screen, as the game will be (and the
+    // Netplay lobby): back in its window when the launcher comes back. Asked
+    // once.
+    bool fullscreen_asked = false;
+    bool fullscreen = false;
   };
   GameSession session;
   // The loading screen's line about the game files, read from the runner's
@@ -4116,12 +4121,18 @@ int main(int argc, char** argv)
       result = 0;
       return;
     }
+    if (ended.fullscreen)
+      SDL_SetWindowFullscreen(window, false);
     if (ended.hidden)
     {
       SDL_ShowWindow(window);
       if (ended.placed)
         SDL_SetWindowPosition(window, ended.x, ended.y);
       SDL_RaiseWindow(window);
+    }
+    else if (ended.fullscreen && ended.placed)
+    {
+      SDL_SetWindowPosition(window, ended.x, ended.y);
     }
     SDL_SetWindowAlwaysOnTop(window, false);
     transition.Back(static_cast<double>(SDL_GetTicksNS()) / 1e9);
@@ -4154,7 +4165,7 @@ int main(int argc, char** argv)
         launch_error = Tr("The host has already started the game.");
         break;
       case moderngekko::frontend::NetplayExitCode::ServerFull:
-        launch_error = Tr("The netplay server is full.");
+        launch_error = Tr("The room is full: it holds 8 people.");
         break;
       case moderngekko::frontend::NetplayExitCode::NicknameRejected:
         launch_error = Tr("The nickname was rejected by the host.");
@@ -4431,6 +4442,17 @@ int main(int argc, char** argv)
       // time).
       if (transition.ArtLeaving(now))
         music.StopLoop(GameTransition::ART_OUT);
+      // With Start in fullscreen, the loading screen fills the screen, as
+      // the game (and the Netplay lobby) will: from when the launcher is all
+      // black, so its pages never change size in sight. Where the window
+      // was is kept, to come back there.
+      if (!ended && config.fullscreen && !session.fullscreen_asked && !session.hidden &&
+          !session.cancelled && transition.Black(now) >= 1.0f)
+      {
+        session.fullscreen_asked = true;
+        session.placed = SDL_GetWindowPosition(window, &session.x, &session.y);
+        session.fullscreen = SDL_SetWindowFullscreen(window, true);
+      }
       // The runner opens its window (launcher_handoff.hpp): the launcher goes
       // over it, while the player is looking at the launcher, until its first
       // picture.
@@ -4449,7 +4471,8 @@ int main(int argc, char** argv)
         if (!session.ready_file.empty())
           fs::remove(session.ready_file, ignored);
         music.Stop();
-        session.placed = SDL_GetWindowPosition(window, &session.x, &session.y);
+        if (!session.fullscreen)
+          session.placed = SDL_GetWindowPosition(window, &session.x, &session.y);
         SDL_SetWindowAlwaysOnTop(window, false);
         SDL_HideWindow(window);
         session.hidden = true;
@@ -5903,6 +5926,29 @@ int main(int argc, char** argv)
         std::lock_guard lock(dialog.mutex);
         dialog.error = std::move(error);
       }
+    }
+    describe(Tr("The game fills the screen, and so do its loading screen and the Netplay "
+                "lobby."));
+    // VSync: the picture waits for the screen (config.ini's vsync).
+    {
+      bool vsync = config.vsync;
+      if (arcade::Switch(Tr("VSync"), &vsync))
+      {
+        config.vsync = vsync;
+        config.resolution = resolutions[resolution_index].text;
+        config.fps_counter = fps_counter;
+        config.controller = selected_controller;
+        std::string error;
+        if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
+        {
+          config.vsync = !vsync;
+          std::lock_guard lock(dialog.mutex);
+          dialog.error = std::move(error);
+        }
+      }
+      describe(Tr("The picture waits for your screen's refresh, so no line cuts across it "
+                  "(tearing). The controls answer a little later. The game runs at its 60 FPS "
+                  "either way."));
     }
     EndSection();
     }
@@ -7677,6 +7723,7 @@ int main(int argc, char** argv)
         loading_logo.uv_min = scene_logo.uv_min;
         loading_logo.uv_max = scene_logo.uv_max;
         loading_logo.backlight = true;
+        loading_logo.sized_for = view.y;
       }
       else if (has_title && title_logo.texture && title_logo.aspect > 0.0f)
       {
@@ -7692,6 +7739,7 @@ int main(int argc, char** argv)
         loading_logo.uv_min = uv_min;
         loading_logo.uv_max = uv_max;
         loading_logo.backlight = true;
+        loading_logo.sized_for = view.y;
       }
       else if (moderngekko::frontend::PlaysSeveralGames() && current_metadata &&
                game_select.Load(renderer, game_select_folder,
@@ -7700,6 +7748,7 @@ int main(int argc, char** argv)
       {
         loading_logo = game_select.LogoFor(current_metadata.metadata->disc_id,
                                            ImGui::GetMainViewport()->Size.y);
+        loading_logo.sized_for = ImGui::GetMainViewport()->Size.y;
       }
       // Resources/title/launch.wav as the game starts, then loading-game.wav
       // over and over (from a little before launch.wav ends) until the game

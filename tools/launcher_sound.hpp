@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -121,6 +122,49 @@ inline std::vector<std::int16_t> ConvertSound(const SoundEffect& sound, int rate
     }
   }
   return out;
+}
+
+// A short tone made here instead of read from a file: the Netplay lobby's
+// countdown beeps. A bright note (with its second and third harmonics) of
+// `frequency` Hz, at once at full strength, held for a moment and then
+// dying away over `seconds`; with `chord`, a second note a fifth above it
+// (the GO). 48 kHz stereo; `volume` 0 to 1.
+inline SoundEffect Beep(double frequency, double seconds, bool chord = false, double volume = 0.45)
+{
+  constexpr int RATE = 48000;
+  constexpr double PI = 3.14159265358979323846;
+  SoundEffect sound;
+  sound.rate = RATE;
+  sound.channels = 2;
+  if (frequency <= 0.0 || seconds <= 0.0)
+    return sound;
+  const auto frames = static_cast<std::size_t>(seconds * RATE);
+  const double hold = seconds * 0.45;
+  // From the hold to the end: down to a hundredth (-40 dB).
+  const double decay = std::log(100.0) / std::max(seconds - hold, 0.001);
+  const auto note = [&](double f, double t) {
+    return (std::sin(2.0 * PI * f * t) + 0.35 * std::sin(4.0 * PI * f * t) +
+            0.12 * std::sin(6.0 * PI * f * t)) /
+           1.47;
+  };
+  sound.samples.resize(frames * 2);
+  for (std::size_t i = 0; i < frames; ++i)
+  {
+    const double t = static_cast<double>(i) / RATE;
+    const double left = seconds - t;
+    // 4 ms in and 5 ms out, so it doesn't click.
+    double envelope = std::min({1.0, t / 0.004, left / 0.005});
+    if (t > hold)
+      envelope *= std::exp(-(t - hold) * decay);
+    double value = note(frequency, t);
+    if (chord)
+      value = (value + 0.7 * note(frequency * 1.5, t)) / 1.7;
+    const auto sample = static_cast<std::int16_t>(
+        std::clamp(value * envelope * volume * 32767.0, -32768.0, 32767.0));
+    sound.samples[i * 2] = sample;
+    sound.samples[i * 2 + 1] = sample;
+  }
+  return sound;
 }
 
 // How long a sound lasts, in seconds.

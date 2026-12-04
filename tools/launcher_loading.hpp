@@ -1,13 +1,14 @@
 // The loading screen between the launcher and the game
-// (launcher_transition.hpp says when and how much): black, the logo in the
-// middle (the title screen's, the same for every game, or else the game's
-// from the selection screen), coming in as on the game selection screen and
-// breathing, and
-// under it a row of chevrons in the launcher's green, lit one after the other
-// as if getting ready to boost. Without a logo (a build without the selection
-// screen's art), only the chevrons. Under them, what the game says it is doing
-// (the Netplay lobby's first check of the game files), and once the loading
-// has gone on for a while, how to stop it.
+// (launcher_transition.hpp says when and how much): black, the logo (the
+// title screen's, the same for every game, or else the game's from the
+// selection screen), coming in as on the game selection screen and
+// breathing, and under it a row of chevrons in the launcher's green, lit one
+// after the other as if getting ready to boost. Without a logo (a build
+// without the selection screen's art), only the chevrons. Near the bottom,
+// the bar with its name; under it, what the game says it is doing (the
+// Netplay lobby's first check of the game files), and at the foot, once the
+// loading has gone on for a while, how to stop it. Laid out for the window
+// it fills, the launcher's or the whole screen.
 #pragma once
 
 #include "launcher_game_select_layout.hpp"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -27,7 +29,8 @@ namespace moderngekko::frontend::ui
 // The logo to show, its size on screen and the part of its picture shown;
 // no texture for none. `backlight`: police lights behind it (SirenLights),
 // for a logo with black in it (the scene's), which the black screen would
-// hide.
+// hide. `sized_for`: the height of the window its size was chosen for; in a
+// taller one (the launcher gone fullscreen) it grows with it. 0: as it is.
 struct LoadingLogo
 {
   ImTextureID texture = ImTextureID_Invalid;
@@ -36,6 +39,7 @@ struct LoadingLogo
   ImVec2 uv_min{0.0f, 0.0f};
   ImVec2 uv_max{1.0f, 1.0f};
   bool backlight = false;
+  float sized_for = 0.0f;
 };
 
 // An ellipse of light, `colour` in its middle, fading to nothing at its edge
@@ -132,18 +136,57 @@ inline void DrawLoadingScreen(ImDrawList* list, ImVec2 origin, ImVec2 size,
     return;
   const float t = transition.ArtSeconds(now);
   constexpr float TAU = 6.2831853f;
-  const ImVec2 centre(origin.x + size.x * 0.5f, origin.y + size.y * 0.5f);
+  const float centre_x = origin.x + size.x * 0.5f;
+  const float row_alpha = alpha * Clamp01((t - 0.15f) / 0.3f);
+  ImFont* font = ImGui::GetFont();
+  const float font_size = ImGui::GetFontSize();
 
-  // The logo, a little above the middle; no wider than 60% of the window.
-  float row_y = centre.y + 30.0f * scale;
+  // From the foot up, each with room to breathe: the hint; the lines under
+  // the bar (room for one is always kept, so the bar stays put when one
+  // comes); the bar; its name and how far, over it.
+  const float margin = std::max(24.0f * scale, size.y * 0.05f);
+  const float hint_y = end.y - margin - font_size;
+  const float line_step = font_size * 1.45f;
+  const int lines_under = (text.status.empty() ? 0 : 1) + (text.detail.empty() ? 0 : 1);
+  const float under_y = hint_y - font_size * 1.6f -
+                        line_step * static_cast<float>(std::max(lines_under, 1) - 1) - font_size;
+  const float bar_height = 4.0f * scale;
+  const float bar_y = under_y - font_size * 0.9f - bar_height;
+  const float label_y = bar_y - font_size * 0.6f - font_size;
+  const float block_top = text.preparing.empty() ? under_y : label_y;
+
+  // The logo and the chevrons, together, a little above the middle of the
+  // room left over them; the logo smaller if it must, to fit.
+  const float chevron_width = 13.0f * scale;
+  const float chevron_height = 22.0f * scale;
+  const float logo_gap = std::max(26.0f * scale, font_size * 1.4f);
+  const float room_top = origin.y + margin;
+  const float room_height = std::max(0.0f, block_top - font_size * 2.0f - room_top);
+  float logo_w = 0.0f;
+  float logo_h = 0.0f;
   if (logo.texture != ImTextureID_Invalid && logo.width > 0.0f && logo.height > 0.0f)
+  {
+    const float grow = logo.sized_for > 0.0f ? size.y / logo.sized_for : 1.0f;
+    logo_w = logo.width * grow;
+    logo_h = logo.height * grow;
+    // No wider than 60% of the window, and room for its pop (8%) and its
+    // breathing.
+    const float fit = std::min({1.0f, size.x * 0.6f / logo_w,
+                                std::max(0.0f, room_height - logo_gap - chevron_height) /
+                                    (logo_h * 1.1f)});
+    logo_w *= fit;
+    logo_h *= fit;
+  }
+  const float group = (logo_h > 0.0f ? logo_h + logo_gap : 0.0f) + chevron_height;
+  const float group_top = room_top + std::max(0.0f, room_height - group) * 0.46f;
+  const float row_y = group_top + group - chevron_height * 0.5f;
+  if (logo_h > 0.0f)
   {
     const Pop pop = LogoPop(t);
     const float zoom = pop.scale * (1.0f + 0.02f * std::sin(t * TAU / 1.6f));
-    const float fit = std::min(1.0f, size.x * 0.6f / logo.width);
-    const float half_w = logo.width * fit * 0.5f;
-    const float half_h = logo.height * fit * 0.5f;
-    const ImVec2 middle(centre.x, centre.y - 30.0f * scale);
+    const float half_w = logo_w * 0.5f;
+    const float half_h = logo_h * 0.5f;
+    const ImVec2 middle(centre_x, group_top + half_h);
     if (logo.backlight)
     {
       // Red on the left, blue on the right, never quite off (the logo's
@@ -161,24 +204,21 @@ inline void DrawLoadingScreen(ImDrawList* list, ImVec2 origin, ImVec2 size,
                    ImVec2(middle.x + half_w * zoom, middle.y + half_h * zoom), logo.uv_min,
                    logo.uv_max,
                    IM_COL32(255, 255, 255, static_cast<int>(255.0f * alpha * pop.alpha)));
-    row_y = middle.y + half_h + 40.0f * scale;
   }
 
   // The chevrons: dim, with a light running through them left to right and
   // a little past the last before it starts over.
   constexpr int COUNT = 5;
-  const float width = 13.0f * scale;
-  const float height = 22.0f * scale;
   const float gap = 11.0f * scale;
   const float thickness = 4.5f * scale;
-  const float row_alpha = alpha * Clamp01((t - 0.15f) / 0.3f);
   const float sweep = std::fmod(std::max(t, 0.0f) * 5.5f, COUNT + 2.5f);
-  float x = centre.x - (COUNT * width + (COUNT - 1) * gap) * 0.5f;
-  for (int i = 0; i < COUNT; ++i, x += width + gap)
+  float x = centre_x - (COUNT * chevron_width + (COUNT - 1) * gap) * 0.5f;
+  for (int i = 0; i < COUNT; ++i, x += chevron_width + gap)
   {
     const float lit = std::max(0.0f, 1.0f - std::abs(sweep - static_cast<float>(i) - 0.5f) / 1.6f);
-    const std::array<ImVec2, 3> points = {ImVec2(x, row_y - height * 0.5f), ImVec2(x + width, row_y),
-                                          ImVec2(x, row_y + height * 0.5f)};
+    const std::array<ImVec2, 3> points = {ImVec2(x, row_y - chevron_height * 0.5f),
+                                          ImVec2(x + chevron_width, row_y),
+                                          ImVec2(x, row_y + chevron_height * 0.5f)};
     const auto colour = [&](float amount) {
       return ImGui::ColorConvertFloat4ToU32(ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y,
                                                    LAUNCHER_ACCENT.z, Clamp01(row_alpha * amount)));
@@ -189,44 +229,52 @@ inline void DrawLoadingScreen(ImDrawList* list, ImVec2 origin, ImVec2 size,
                       thickness);
   }
 
-  // The text lines, centred, in the window's font.
-  ImFont* font = ImGui::GetFont();
-  const float font_size = ImGui::GetFontSize();
+  // A line of text, centred, in the window's font: smaller if it would be
+  // wider than the window (less its margins).
   const auto line = [&](const std::string& line_text, float y, float brightness) {
     if (line_text.empty())
       return;
-    const ImVec2 extent = ImGui::CalcTextSize(line_text.c_str());
+    float line_size = font_size;
+    ImVec2 extent = font->CalcTextSizeA(line_size, FLT_MAX, 0.0f, line_text.c_str());
+    const float widest = size.x - margin * 2.0f;
+    if (extent.x > widest && extent.x > 0.0f)
+    {
+      line_size *= widest / extent.x;
+      extent = font->CalcTextSizeA(line_size, FLT_MAX, 0.0f, line_text.c_str());
+    }
     const int level = static_cast<int>(255.0f * brightness);
-    list->AddText(font, font_size, ImVec2(centre.x - extent.x * 0.5f, y),
+    list->AddText(font, line_size, ImVec2(centre_x - extent.x * 0.5f, y + font_size - line_size),
                   IM_COL32(level, level, level, static_cast<int>(255.0f * row_alpha)),
                   line_text.c_str());
   };
-  const float text_y = row_y + height * 0.5f + 28.0f * scale;
-  line(text.status, text_y, 1.0f);
-  line(text.detail, text_y + font_size * 1.6f, 0.62f);
-  line(text.hint, origin.y + size.y - font_size - 28.0f * scale, 0.5f);
+  line(text.status, under_y, 1.0f);
+  line(text.detail, text.status.empty() ? under_y : under_y + line_step, 0.62f);
+  line(text.hint, hint_y, 0.5f);
 
-  // The bar near the bottom: its name over it on the left, how far on the
-  // right, a thin track and the fill in the accent colour, a light at its
-  // head.
+  // The bar: its name over it on the left, how far on the right, a thin
+  // track and the fill in the accent colour, a light at its head.
   if (!text.preparing.empty())
   {
-    const float bar_width = std::min(380.0f * scale, size.x * 0.5f);
-    const float bar_height = 4.0f * scale;
-    const float bar_x = centre.x - bar_width * 0.5f;
-    const float bar_y = origin.y + size.y - font_size - 74.0f * scale;
+    const float bar_width =
+        std::clamp(size.x * 0.4f, std::min(380.0f * scale, size.x * 0.6f), size.x * 0.6f);
+    const float bar_x = centre_x - bar_width * 0.5f;
     // How far: the work the runner reports (Netplay's check of the game
     // files), or the loading screen's own time.
     const float progress = Clamp01(text.bar_percent >= 0 ? static_cast<float>(text.bar_percent) / 100.0f
                                                          : transition.Progress(now));
     const int text_alpha = static_cast<int>(255.0f * row_alpha);
-    list->AddText(font, font_size, ImVec2(bar_x, bar_y - font_size - 8.0f * scale),
-                  IM_COL32(225, 228, 222, text_alpha), text.preparing.c_str());
     char percent[8];
     std::snprintf(percent, sizeof percent, "%d%%", static_cast<int>(progress * 100.0f + 0.5f));
-    const ImVec2 percent_size = ImGui::CalcTextSize(percent);
-    list->AddText(font, font_size,
-                  ImVec2(bar_x + bar_width - percent_size.x, bar_y - font_size - 8.0f * scale),
+    const ImVec2 percent_size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, percent);
+    // The name, smaller if it would reach the percentage.
+    float name_size = font_size;
+    const float name_room = bar_width - percent_size.x - font_size;
+    const float name_width = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text.preparing.c_str()).x;
+    if (name_width > name_room && name_width > 0.0f)
+      name_size *= std::max(0.0f, name_room) / name_width;
+    list->AddText(font, name_size, ImVec2(bar_x, label_y + font_size - name_size),
+                  IM_COL32(225, 228, 222, text_alpha), text.preparing.c_str());
+    list->AddText(font, font_size, ImVec2(bar_x + bar_width - percent_size.x, label_y),
                   ImGui::ColorConvertFloat4ToU32(ImVec4(LAUNCHER_ACCENT.x, LAUNCHER_ACCENT.y,
                                                         LAUNCHER_ACCENT.z, row_alpha)),
                   percent);

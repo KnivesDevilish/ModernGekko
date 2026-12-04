@@ -5,6 +5,7 @@
 #include "launcher_sound.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -132,6 +133,32 @@ int main()
     second.samples.assign(3000, 0);
     if (SoundSeconds(second) != 1.5 || SoundSeconds(SoundEffect{}) != 0.0)
       return 13;
+  }
+  // The lobby's countdown beeps: 48 kHz stereo, as long as asked, the same
+  // on both sides, silent at both ends (no click) and loudest near the start.
+  {
+    const SoundEffect beep = Beep(880.0, 0.25);
+    if (beep.rate != 48000 || beep.channels != 2 || SoundSeconds(beep) < 0.249 ||
+        SoundSeconds(beep) > 0.251)
+      return 14;
+    int loudest_at = 0;
+    int loudest = 0;
+    for (std::size_t i = 0; i + 1 < beep.samples.size(); i += 2)
+    {
+      if (beep.samples[i] != beep.samples[i + 1])
+        return 15;
+      if (std::abs(beep.samples[i]) > loudest)
+      {
+        loudest = std::abs(beep.samples[i]);
+        loudest_at = static_cast<int>(i / 2);
+      }
+    }
+    if (beep.samples.front() != 0 || std::abs(beep.samples[beep.samples.size() - 2]) > 200 ||
+        loudest < 10000 || loudest > 32767 * 0.46 || loudest_at > 48000 * 0.25 * 0.5)
+      return 16;
+    const SoundEffect go = Beep(1318.5, 0.6, true);
+    if (SoundSeconds(go) < 0.599 || Beep(0.0, 1.0).samples.size() != 0)
+      return 17;
   }
 
   std::puts("launcher sound: ok");

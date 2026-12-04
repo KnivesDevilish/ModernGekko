@@ -81,6 +81,9 @@ struct ConfigResult {
   // show_fps_in_title is left out: the title no longer shows them.
   std::string fps_counter = "hidden";
   bool fullscreen = false;
+  // The picture waits for the screen's refresh (no tearing, a little more
+  // delay to the controls). Off, as Dolphin has it.
+  bool vsync = false;
   // "16:9", "4:3" or "custom" (see SupportedAspectRatios; an earlier
   // version's "stretch" or "ultrawide" is read as "16:9").
   std::string aspect_ratio = "16:9";
@@ -122,6 +125,9 @@ struct ConfigResult {
   // The invite server, "host" or "host:port": Dolphin's public traversal
   // server unless config.ini names another one.
   std::string invite_server = "stun.dolphin-emu.org";
+  // The Netplay lobby's avatar this player chose (tools/lobby_avatars.hpp),
+  // by id; empty for none. config.ini's [Netplay] avatar=.
+  std::string netplay_avatar;
   // The file mods turned on (tools/file_mods.hpp), by folder name, in the
   // order they apply: config.ini's [Mods] mod= lines, one each.
   std::vector<std::string> mods;

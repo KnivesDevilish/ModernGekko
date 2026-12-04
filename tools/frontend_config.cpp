@@ -1,5 +1,6 @@
 #include "frontend_config.hpp"
 #include "game_borders.hpp"
+#include "lobby_avatars.hpp"
 #include "text_paths.hpp"
 #include "ui_text.hpp"
 
@@ -471,6 +472,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "fullscreen") {
       if (!ParseBoolean(value, &config.fullscreen))
         return {.error = "fullscreen must be true or false"};
+    } else if (key == "vsync") {
+      if (!ParseBoolean(value, &config.vsync))
+        return {.error = "vsync must be true or false"};
     } else if (key == "aspect_ratio") {
       config.aspect_ratio = NormalizeAspectRatio(raw_value);
       if (config.aspect_ratio.empty())
@@ -561,6 +565,10 @@ ConfigResult LoadConfig(const fs::path &user_directory,
       if (value != "code" && value != "ip")
         return {.error = "netplay connection must be code or ip"};
       config.netplay_connection = value;
+    } else if (key == "avatar") {
+      // An id the build's list lacks just shows none; one that can't be an
+      // id is dropped.
+      config.netplay_avatar = ValidAvatarId(raw_value) ? raw_value : std::string();
     } else if (key == "invite_server") {
       if (!ValidInviteServer(raw_value))
         return {.error = "invite_server must be a host name, optionally "
@@ -626,7 +634,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
       config.netplay_port == 0 ||
       (config.netplay_connection != "code" &&
        config.netplay_connection != "ip") ||
-      !ValidInviteServer(config.invite_server)) {
+      !ValidInviteServer(config.invite_server) ||
+      (!config.netplay_avatar.empty() && !ValidAvatarId(config.netplay_avatar))) {
     if (error)
       *error = "invalid frontend settings";
     return false;
@@ -738,6 +747,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
        << config.resolution << '\n'
        << "backend=" << graphics_backend << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
+       << "# Wait for the screen's refresh: no tearing, a little more delay\n"
+       << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "# The game window out of fullscreen: auto (fits the screen) or a\n"
        << "# size such as 1280x720\n"
        << "window_size=" << config.window_size << '\n'
@@ -781,6 +792,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
        << "connection=" << config.netplay_connection << '\n'
        << "# The server that hands out invite codes: host or host:port\n"
        << "invite_server=" << config.invite_server << '\n'
+       << "# Your avatar in the Netplay lobby, by its id; empty for none\n"
+       << "avatar=" << config.netplay_avatar << '\n'
        << "[Mods]\n"
        << "# The mods turned on, by the name of their folder in Mods, one\n"
        << "# mod= line each; a later one's files win over an earlier one's\n";

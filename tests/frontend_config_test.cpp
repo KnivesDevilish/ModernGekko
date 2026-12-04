@@ -38,6 +38,10 @@ int main() {
   moderngekko::frontend::ConfigResult netplay_config = loaded;
   netplay_config.graphics_backend = "OpenGL";
   netplay_config.fullscreen = true;
+  // VSync is off until turned on.
+  if (netplay_config.vsync)
+    return 93;
+  netplay_config.vsync = true;
   netplay_config.controllers = {controller, "SDL/1/Second Controller"};
   netplay_config.controller = controller;
   netplay_config.netplay_nickname = "Kirby";
@@ -50,6 +54,10 @@ int main() {
     return 20;
   netplay_config.netplay_connection = "ip";
   netplay_config.invite_server = "203.0.113.5:6262";
+  // No avatar until one is chosen in the lobby.
+  if (!netplay_config.netplay_avatar.empty())
+    return 90;
+  netplay_config.netplay_avatar = "e-10000g";
   if (!moderngekko::frontend::SaveConfig(directory, netplay_config, &error))
     return 6;
   const auto netplay_loaded =
@@ -62,8 +70,9 @@ int main() {
       netplay_loaded.netplay_buffer != "auto" ||
       netplay_loaded.netplay_connection != "ip" ||
       netplay_loaded.invite_server != "203.0.113.5:6262" ||
+      netplay_loaded.netplay_avatar != "e-10000g" ||
       netplay_loaded.graphics_backend != "OGL" ||
-      !netplay_loaded.fullscreen) {
+      !netplay_loaded.fullscreen || !netplay_loaded.vsync) {
     return 7;
   }
   auto invalid_invite = netplay_config;
@@ -74,6 +83,20 @@ int main() {
   invalid_invite.invite_server = "stun.example.org:99999";
   if (moderngekko::frontend::SaveConfig(directory, invalid_invite, &error))
     return 22;
+  invalid_invite = netplay_config;
+  invalid_invite.netplay_avatar = "Not An Id";
+  if (moderngekko::frontend::SaveConfig(directory, invalid_invite, &error))
+    return 91;
+  // An avatar config.ini names with what can't be an id reads as none.
+  {
+    const fs::path odd = directory / "odd_avatar";
+    fs::create_directories(odd);
+    std::ofstream(odd / "config.ini")
+        << "[Video]\nresolution=1920x1080\n[Netplay]\navatar=Sonic The Hedgehog\n";
+    const auto odd_loaded = moderngekko::frontend::LoadConfig(odd, false);
+    if (!odd_loaded || !odd_loaded.netplay_avatar.empty())
+      return 92;
+  }
 
   auto invalid_netplay = netplay_config;
   invalid_netplay.netplay_address = "not a host";
