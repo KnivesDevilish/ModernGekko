@@ -1569,6 +1569,15 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
     // The lobby stays, on GO, until the game's window opens, so nothing of
     // the desktop shows between the two (in fullscreen above all).
     RuntimeConfig game_config = runtime_config;
+    // The game's ports this computer's players hold, in order (none when
+    // watching): the mods' meters and sounds follow them.
+    game_config.netplay = true;
+    game_config.netplay_ports.clear();
+    const auto pad_map = client->GetPadMapping();
+    for (std::size_t port = 0; port < pad_map.size(); ++port) {
+      if (pad_map[port] == client->GetLocalPlayerId())
+        game_config.netplay_ports.push_back(static_cast<int>(port));
+    }
     game_config.window_opening = [&window,
                                   opening = runtime_config.window_opening] {
       window.Close();

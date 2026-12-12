@@ -472,9 +472,6 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "fullscreen") {
       if (!ParseBoolean(value, &config.fullscreen))
         return {.error = "fullscreen must be true or false"};
-    } else if (key == "vsync") {
-      if (!ParseBoolean(value, &config.vsync))
-        return {.error = "vsync must be true or false"};
     } else if (key == "aspect_ratio") {
       config.aspect_ratio = NormalizeAspectRatio(raw_value);
       if (config.aspect_ratio.empty())
@@ -747,8 +744,6 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
        << config.resolution << '\n'
        << "backend=" << graphics_backend << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
-       << "# Wait for the screen's refresh: no tearing, a little more delay\n"
-       << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "# The game window out of fullscreen: auto (fits the screen) or a\n"
        << "# size such as 1280x720\n"
        << "window_size=" << config.window_size << '\n'

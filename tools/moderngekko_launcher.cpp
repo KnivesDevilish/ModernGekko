@@ -5929,27 +5929,6 @@ int main(int argc, char** argv)
     }
     describe(Tr("The game fills the screen, and so do its loading screen and the Netplay "
                 "lobby."));
-    // VSync: the picture waits for the screen (config.ini's vsync).
-    {
-      bool vsync = config.vsync;
-      if (arcade::Switch(Tr("VSync"), &vsync))
-      {
-        config.vsync = vsync;
-        config.resolution = resolutions[resolution_index].text;
-        config.fps_counter = fps_counter;
-        config.controller = selected_controller;
-        std::string error;
-        if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
-        {
-          config.vsync = !vsync;
-          std::lock_guard lock(dialog.mutex);
-          dialog.error = std::move(error);
-        }
-      }
-      describe(Tr("The picture waits for your screen's refresh, so no line cuts across it "
-                  "(tearing). The controls answer a little later. The game runs at its 60 FPS "
-                  "either way."));
-    }
     EndSection();
     }
     if (settings_sub == 1)
@@ -7006,24 +6985,7 @@ int main(int argc, char** argv)
     }
       if (current_page == LauncherPage::Mods)
       {
-    // The title, and at the right of its line EXPANSIONS · PLANNED, which
-    // says what they will be while the mouse is on it.
     arcade::PageTitle(Tr("Mods & expansions"), fonts.bold, scale);
-    ImGui::SameLine();
-    {
-      const std::string planned =
-          std::string(Tr("EXPANSIONS")) + "  \xC2\xB7  " + Tr("PLANNED");
-      DrawStatusPill(planned.c_str(), LAUNCHER_ACCENT, scale, true);
-      if (ImGui::BeginItemTooltip())
-      {
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
-        ImGui::TextUnformatted(Tr("Story campaigns, characters, tracks and more, made by the "
-                                  "community, without changing the original game files."));
-        ImGui::TextDisabled("%s", Tr("A long-term goal of the project."));
-        ImGui::PopTextWrapPos();
-        ImGui::EndTooltip();
-      }
-    }
     // Two panes as tall as the page has left, so the page itself never
     // scrolls (each pane does, inside): the list of mods on the left, the
     // one chosen on the right, with its picture. Nothing in them is sized

@@ -129,7 +129,8 @@ void Run(std::stop_token stop, ModSounds::State* state)
 }
 }  // namespace
 
-std::unique_ptr<ModSounds> ModSounds::Create(const std::vector<fs::path>& mods)
+std::unique_ptr<ModSounds> ModSounds::Create(const std::vector<fs::path>& mods, bool netplay,
+                                             const std::vector<int>& local_ports)
 {
   auto state = std::make_shared<State>();
   for (const fs::path& mod : mods)
@@ -192,6 +193,14 @@ std::unique_ptr<ModSounds> ModSounds::Create(const std::vector<fs::path>& mods)
   }
   if (state->engine.Empty())
     return nullptr;
+  state->engine.SetHeardPorts(HeardPorts(netplay, local_ports));
+  if (netplay)
+  {
+    std::cerr << "mod sounds: Netplay, heard ports:";
+    for (const int port : local_ports)
+      std::cerr << ' ' << port + 1;
+    std::cerr << (local_ports.empty() ? " all (watching)\n" : "\n");
+  }
   return std::unique_ptr<ModSounds>(new ModSounds(std::move(state)));
 }
 

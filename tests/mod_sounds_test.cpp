@@ -2,6 +2,7 @@
 // WAV files, and the mixing as the words in memory say.
 #include "mod_sounds_core.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -198,5 +199,24 @@ int main()
   }
   if (std::fabs(Peak(out) - 0.25) > 0.01)
     return 15;
+
+  // Netplay: only this computer's players' ports, or all of them when it
+  // only watches; all of them off Netplay.
+  using Heard = std::array<bool, mg::MOD_SOUND_PORTS>;
+  if (mg::HeardPorts(false, {}) != Heard{true, true, true, true} ||
+      mg::HeardPorts(false, {2}) != Heard{true, true, true, true} ||
+      mg::HeardPorts(true, {2}) != Heard{false, false, true, false} ||
+      mg::HeardPorts(true, {0, 3}) != Heard{true, false, false, true} ||
+      mg::HeardPorts(true, {}) != Heard{true, true, true, true})
+    return 16;
+  // Port 1's loop isn't heard on a computer that holds port 3 only.
+  engine.SetHeardPorts(mg::HeardPorts(true, {2}));
+  for (std::uint32_t beat = 300; beat < 310; ++beat)
+  {
+    memory.words[config->heartbeat] = beat;
+    step(0.05);
+  }
+  if (Peak(out) > 0.01)
+    return 17;
   return 0;
 }

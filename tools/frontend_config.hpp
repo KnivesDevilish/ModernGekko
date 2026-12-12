@@ -81,9 +81,6 @@ struct ConfigResult {
   // show_fps_in_title is left out: the title no longer shows them.
   std::string fps_counter = "hidden";
   bool fullscreen = false;
-  // The picture waits for the screen's refresh (no tearing, a little more
-  // delay to the controls). Off, as Dolphin has it.
-  bool vsync = false;
   // "16:9", "4:3" or "custom" (see SupportedAspectRatios; an earlier
   // version's "stretch" or "ultrawide" is read as "16:9").
   std::string aspect_ratio = "16:9";

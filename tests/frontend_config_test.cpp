@@ -38,10 +38,6 @@ int main() {
   moderngekko::frontend::ConfigResult netplay_config = loaded;
   netplay_config.graphics_backend = "OpenGL";
   netplay_config.fullscreen = true;
-  // VSync is off until turned on.
-  if (netplay_config.vsync)
-    return 93;
-  netplay_config.vsync = true;
   netplay_config.controllers = {controller, "SDL/1/Second Controller"};
   netplay_config.controller = controller;
   netplay_config.netplay_nickname = "Kirby";
@@ -72,7 +68,7 @@ int main() {
       netplay_loaded.invite_server != "203.0.113.5:6262" ||
       netplay_loaded.netplay_avatar != "e-10000g" ||
       netplay_loaded.graphics_backend != "OGL" ||
-      !netplay_loaded.fullscreen || !netplay_loaded.vsync) {
+      !netplay_loaded.fullscreen) {
     return 7;
   }
   auto invalid_invite = netplay_config;

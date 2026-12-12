@@ -381,6 +381,21 @@ inline std::optional<ModSound> ParseWav(const std::vector<std::uint8_t>& bytes, 
 }
 
 // The sounds of all the mods, mixed as their words say.
+// The ports whose sounds play: all of them in a game on one computer; in
+// Netplay, this computer's players' (`local_ports`), as another's drift isn't
+// this one's to hear, or all of them for a spectator, who watches everyone.
+inline std::array<bool, MOD_SOUND_PORTS> HeardPorts(bool netplay, const std::vector<int>& local_ports)
+{
+  std::array<bool, MOD_SOUND_PORTS> heard{};
+  heard.fill(!netplay || local_ports.empty());
+  for (const int port : local_ports)
+  {
+    if (netplay && port >= 0 && port < MOD_SOUND_PORTS)
+      heard[static_cast<std::size_t>(port)] = true;
+  }
+  return heard;
+}
+
 class ModSoundEngine
 {
 public:
@@ -398,6 +413,9 @@ public:
 
   bool Empty() const { return m_mods.empty(); }
 
+  // Which ports' sounds play (HeardPorts); all of them until set.
+  void SetHeardPorts(const std::array<bool, MOD_SOUND_PORTS>& heard) { m_heard = heard; }
+
   // Reads the mods' words. `now` in seconds, from any start.
   void Poll(const ReadWord& read, double now)
   {
@@ -410,7 +428,7 @@ public:
       {
         Port& port = mod.ports[p];
         const std::uint32_t offset = 4u * static_cast<std::uint32_t>(p);
-        if (!here)
+        if (!here || !m_heard[static_cast<std::size_t>(p)])
         {
           port.seen = false;
           port.counted = false;
@@ -549,6 +567,7 @@ private:
   }
 
   std::vector<Mod> m_mods;
+  std::array<bool, MOD_SOUND_PORTS> m_heard{true, true, true, true};
   std::vector<Voice> m_voices;
 };
 }  // namespace moderngekko::detail

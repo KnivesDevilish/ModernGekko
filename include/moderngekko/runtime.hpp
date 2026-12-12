@@ -236,6 +236,11 @@ struct RuntimeConfig
   // code (.rel and .dol files) is left out: the recompiled module was made
   // from the game's own.
   std::vector<std::filesystem::path> file_mods;
+  // Netplay: the game's controller ports (0 to 3) this computer's players
+  // hold, in order; none for a spectator. The mods' meters and sounds follow
+  // them, so another player's drift doesn't show or sound here.
+  bool netplay = false;
+  std::vector<int> netplay_ports;
   GraphicsSettings graphics;
   AudioSettings audio;
   InputSettings input;

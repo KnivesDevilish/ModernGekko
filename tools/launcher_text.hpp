@@ -185,11 +185,6 @@ inline constexpr Translation SPANISH_TEXTS[] = {
     {"Start in fullscreen", "Iniciar en pantalla completa"},
     {"The game fills the screen, and so do its loading screen and the Netplay lobby.",
      "El juego ocupa toda la pantalla, y también su pantalla de carga y el lobby de Netplay."},
-    {"VSync", "VSync"},
-    {"The picture waits for your screen's refresh, so no line cuts across it (tearing). The "
-     "controls answer a little later. The game runs at its 60 FPS either way.",
-     "La imagen espera al refresco de tu pantalla, así ninguna línea la corta (tearing). Los "
-     "controles responden un poco más tarde. El juego va a sus 60 FPS igualmente."},
     {"FPS counter", "Contador de FPS"},
     {"Hidden", "Oculto"},
     {"Top left", "Arriba a la izquierda"},
@@ -698,10 +693,6 @@ inline constexpr Translation SPANISH_TEXTS[] = {
      "no tiene carpeta files, carpeta textures ni patches.ini"},
     {"Textures", "Texturas"},
     {"Data patches", "Parches"},
-    {"EXPANSIONS", "EXPANSIONES"},
-    {"PLANNED", "PLANEADO"},
-    {"Story campaigns, characters, tracks and more, made by the community, without changing the original game files.", "Campañas de historia, personajes, pistas y más, creados por la comunidad, sin modificar los archivos originales del juego."},
-    {"A long-term goal of the project.", "Una meta a largo plazo del proyecto."},
     {"IN THIS VERSION", "EN ESTA VERSIÓN"},
     {"License: %s", "Licencia: %s"},
     // Moving through the launcher with a gamepad
@@ -848,10 +839,6 @@ inline constexpr Translation JAPANESE_TEXTS[] = {
     {"Start in fullscreen", "フルスクリーンで起動"},
     {"The game fills the screen, and so do its loading screen and the Netplay lobby.",
      "ゲームを全画面で表示します。読み込み画面とネットプレイのロビーも全画面になります。"},
-    {"VSync", "VSync"},
-    {"The picture waits for your screen's refresh, so no line cuts across it (tearing). The "
-     "controls answer a little later. The game runs at its 60 FPS either way.",
-     "画面のリフレッシュに合わせて表示し、映像の横ずれをなくします。操作への反応はほんのわずか長くなります。どちらでもゲームは60 FPSで動きます。"},
     {"FPS counter", "FPSカウンター"},
     {"Hidden", "表示しない"},
     {"Top left", "左上"},
@@ -1337,10 +1324,6 @@ inline constexpr Translation JAPANESE_TEXTS[] = {
      "filesフォルダーもtexturesフォルダーもpatches.iniもありません"},
     {"Textures", "テクスチャ"},
     {"Data patches", "データパッチ"},
-    {"EXPANSIONS", "拡張コンテンツ"},
-    {"PLANNED", "予定"},
-    {"Story campaigns, characters, tracks and more, made by the community, without changing the original game files.", "ストーリー、キャラクター、コースなど、コミュニティが作るコンテンツ。元のゲームファイルは変更しません。"},
-    {"A long-term goal of the project.", "プロジェクトの長期的な目標です。"},
     {"IN THIS VERSION", "このバージョンの変更"},
     {"License: %s", "ライセンス：%s"},
     // Moving through the launcher with a gamepad

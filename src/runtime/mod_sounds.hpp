@@ -20,7 +20,11 @@ class ModSounds
 public:
   // Reads the sounds.ini of each mod folder (in order); nullptr when none
   // has one that works. Says in the log what it loaded and what it left out.
-  static std::unique_ptr<ModSounds> Create(const std::vector<std::filesystem::path>& mods);
+  // In Netplay (`netplay`), only this computer's players' ports
+  // (`local_ports`) are heard, or all of them for a spectator (HeardPorts).
+  static std::unique_ptr<ModSounds> Create(const std::vector<std::filesystem::path>& mods,
+                                           bool netplay = false,
+                                           const std::vector<int>& local_ports = {});
   ~ModSounds();
   ModSounds(const ModSounds&) = delete;
   ModSounds& operator=(const ModSounds&) = delete;

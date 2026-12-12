@@ -1163,9 +1163,15 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   if (impl->config.graphics.internal_resolution_scale)
     Config::SetBase(Config::GFX_EFB_SCALE,
                     *impl->config.graphics.internal_resolution_scale);
-  Config::SetBase(Config::GFX_ENHANCE_POST_SHADER,
-                  impl->config.graphics.post_processing_shader);
-  Config::SetBase(Config::GFX_VSYNC, impl->config.graphics.vsync);
+  // Without a post-processing shader from the launcher, a mod's screen effect
+  // ([screen ...] in its hud.ini, mod_hud.hpp) can use its own.
+  std::string post_shader = impl->config.graphics.post_processing_shader;
+  if (post_shader.empty() && !impl->config.headless)
+    post_shader = detail::ModHud::InstallScreenShader(impl->config.file_mods);
+  Config::SetBase(Config::GFX_ENHANCE_POST_SHADER, post_shader);
+  // VSync stays off, whatever Dolphin's GFX.ini says (a build that offered
+  // it may have left it on there): the game paces itself at 60 FPS.
+  Config::SetBase(Config::GFX_VSYNC, false);
   Config::SetBase(Config::GFX_SHADER_CACHE, true);
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
                   ShaderCompilationMode::AsynchronousUberShaders);
@@ -1521,13 +1527,15 @@ RuntimeRunResult Runtime::Run() {
   // into the game's sound while it runs.
   std::unique_ptr<detail::ModSounds> mod_sounds;
   if (!m_impl->config.headless)
-    mod_sounds = detail::ModSounds::Create(m_impl->config.file_mods);
+    mod_sounds = detail::ModSounds::Create(m_impl->config.file_mods, m_impl->config.netplay,
+                                           m_impl->config.netplay_ports);
   // The mods' charge meters (mod_hud.hpp): their hud.ini, drawn over the game
   // on the video thread.
   std::unique_ptr<detail::ModHud> mod_hud;
   Common::EventHook mod_hud_hook;
   if (!m_impl->config.headless)
-    mod_hud = detail::ModHud::Create(m_impl->config.file_mods);
+    mod_hud = detail::ModHud::Create(m_impl->config.file_mods, m_impl->config.netplay,
+                                     m_impl->config.netplay_ports);
   if (mod_hud) {
     mod_hud_hook = GetVideoEvents().before_present_event.Register(
         [hud = mod_hud.get()](const PresentInfo &) { hud->AddToFrame(); });
