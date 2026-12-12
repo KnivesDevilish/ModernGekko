@@ -28,10 +28,9 @@ import sys
 from fontTools import subset
 from fontTools.ttLib import TTCollection
 
-# Japanese the launcher draws outside JAPANESE_TEXTS: the Credits page's name
-# (moderngekko_launcher.cpp) and the language menu's 日本語 (launcher_text.hpp),
-# both written there as "\xE5..." escapes.
-CHARACTERS = "奈依茲・悪魔的日本語"
+# Japanese the launcher draws outside JAPANESE_TEXTS: the language menu's 日本語
+# (launcher_text.hpp), written there as "\xE6..." escapes.
+CHARACTERS = "日本語"
 
 
 def japanese_text_characters(root):

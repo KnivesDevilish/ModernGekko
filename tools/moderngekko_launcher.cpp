@@ -1301,12 +1301,9 @@ void DrawCreditsPage(ImFont* bold, const CreditsThanks& thanks,
                  bold);
   const bool top_columns = version_section && BeginPageColumns("##credits_top");
   BeginSection("##credits_author", Tr("CREATED BY"));
-  // Naizu Akumateki, written in Japanese.
   ImGui::PushFont(bold, ImGui::GetStyle().FontSizeBase * 1.35f);
-  ImGui::TextUnformatted("\xE5\xA5\x88\xE4\xBE\x9D\xE8\x8C\xB2\xE3\x83\xBB\xE6\x82\xAA\xE9\xAD\x94"
-                         "\xE7\x9A\x84");
+  ImGui::TextUnformatted("KnivesDevilish");
   ImGui::PopFont();
-  ImGui::TextDisabled("JP: Naizu Akumateki \xC2\xB7 EN: KnivesDevilish");
   DrawWebLink("github.com/KnivesDevilish/SR-Source",
               "https://github.com/KnivesDevilish/SR-Source");
   ImGui::Spacing();
