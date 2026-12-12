@@ -134,18 +134,8 @@ inline constexpr Translation SPANISH_TEXTS[] = {
     {"Mods go in %s", "Los mods van en %s"},
 
     // Settings page
-    {"CPU CORE", "NÚCLEO DE CPU"},
     {"JIT64 (recommended)", "JIT64 (recomendado)"},
     {"StaticRecomp (experimental)", "StaticRecomp (experimental)"},
-    {"JIT64 is the validated full-speed mode. StaticRecomp runs the recompiled game code and is "
-     "still being optimized.",
-     "JIT64 es el modo validado a velocidad completa. StaticRecomp ejecuta el código recompilado "
-     "del juego y todavía se está optimizando."},
-    {"Netplay: everyone plays with the host's CPU core.",
-     "Netplay: todos juegan con el núcleo de CPU del anfitrión."},
-    {"MODERNGEKKO_STATICRECOMP=%s is set in the environment and overrides this setting.",
-     "MODERNGEKKO_STATICRECOMP=%s está definido en el entorno y tiene prioridad sobre este "
-     "ajuste."},
     {"GRAPHICS", "GRÁFICOS"},
     {"Graphics backend", "Motor gráfico"},
     {"Internal resolution", "Resolución interna"},
@@ -788,17 +778,8 @@ inline constexpr Translation JAPANESE_TEXTS[] = {
     {"None", "なし"},
     {"Mods go in %s", "MODは %s に入れてください"},
     // Settings page
-    {"CPU CORE", "CPUコア"},
     {"JIT64 (recommended)", "JIT64（推奨）"},
     {"StaticRecomp (experimental)", "StaticRecomp（実験的）"},
-    {"JIT64 is the validated full-speed mode. StaticRecomp runs the recompiled game code and is "
-     "still being optimized.",
-     "JIT64は動作確認済みのフルスピードモードです。StaticRecompは再コ"
-     "ンパイルしたゲームコードを実行するモードで、現在も最適化中です。"},
-    {"Netplay: everyone plays with the host's CPU core.", "ネットプレイ：全員がホストのCPUコアでプレイします。"},
-    {"MODERNGEKKO_STATICRECOMP=%s is set in the environment and overrides this setting.",
-     "環境変数 MODERNGEKKO_STATICRECOMP=%s が設定されてい"
-     "るため、この設定より優先されます。"},
     {"GRAPHICS", "グラフィック"},
     {"Graphics backend", "グラフィックバックエンド"},
     {"Internal resolution", "内部解像度"},

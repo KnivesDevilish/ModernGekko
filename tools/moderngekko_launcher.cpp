@@ -3112,6 +3112,13 @@ int main(int argc, char** argv)
                              config.error.c_str(), nullptr);
     return 2;
   }
+  // The launcher plays with JIT64: StaticRecomp is paused until after 1.0.0, so
+  // Settings no longer offers it, and a cpu_core=staticrecomp an older launcher
+  // left in config.ini doesn't count from here. The runner gives this variable
+  // priority over config.ini and inherits it. A value already set wins (0 = don't
+  // overwrite), so a build from source can still try StaticRecomp by starting the
+  // launcher with MODERNGEKKO_STATICRECOMP=1.
+  SDL_setenv_unsafe("MODERNGEKKO_STATICRECOMP", "0", 0);
 
 #if defined(__linux__)
   SDL_SetHint(SDL_HINT_VIDEO_DRIVER, use_wayland ? "wayland" : "x11");
@@ -3484,13 +3491,6 @@ int main(int argc, char** argv)
     if (config.graphics_backend == graphics_backends[i].value)
       graphics_backend_index = static_cast<int>(i);
   }
-  const auto& cpu_cores = moderngekko::frontend::SupportedCpuCores();
-  int cpu_core_index = 0;
-  for (std::size_t i = 0; i < cpu_cores.size(); ++i)
-  {
-    if (config.cpu_core == cpu_cores[i].value)
-      cpu_core_index = static_cast<int>(i);
-  }
   const auto& aspect_ratios = moderngekko::frontend::SupportedAspectRatios();
   int aspect_ratio_index = 0;
   for (std::size_t i = 0; i < aspect_ratios.size(); ++i)
@@ -3579,11 +3579,6 @@ int main(int argc, char** argv)
   const bool has_complete_save = !complete_saves.empty();
   Uint64 save_checked_at = 0;
 #endif
-  // The runner gives MODERNGEKKO_STATICRECOMP priority over config.ini and
-  // inherits this process' environment, so say so when it is set.
-  const char* cpu_core_environment_value = std::getenv("MODERNGEKKO_STATICRECOMP");
-  const std::string cpu_core_override =
-      cpu_core_environment_value ? cpu_core_environment_value : "";
 
   // StateSaves is Dolphin's own state directory, so states written in-game land
   // here without any extra configuration and show up on the next launch.
@@ -5597,8 +5592,8 @@ int main(int argc, char** argv)
       }
     };
     // Two columns of about the same height, so the page fits the window:
-    // first the game window on the left, the CPU core and the language on the
-    // right; then the picture on the left and the sound on the right.
+    // first the game window on the left and the language on the right; then
+    // the picture on the left and the sound on the right.
     const bool settings_columns = BeginPageColumns("##settings_columns");
     if (settings_sub == 0)
     {
@@ -6092,52 +6087,6 @@ int main(int argc, char** argv)
       NextPageColumn();
     if (settings_sub == 0)
     {
-    BeginSection("##settings_cpu", Tr("CPU CORE"));
-    ImGui::SetNextItemWidth(-1.0f);
-    if (arcade::BeginSelector("##cpu_core", Tr(cpu_cores[cpu_core_index].text)))
-    {
-      for (std::size_t i = 0; i < cpu_cores.size(); ++i)
-      {
-        const bool selected = cpu_core_index == static_cast<int>(i);
-        if (arcade::SelectorItem(Tr(cpu_cores[i].text), selected))
-        {
-          const std::string previous = config.cpu_core;
-          config.cpu_core = cpu_cores[i].value;
-          config.resolution = resolutions[resolution_index].text;
-          config.fps_counter = fps_counter;
-          config.controller = selected_controller;
-          std::string error;
-          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
-          {
-            cpu_core_index = static_cast<int>(i);
-          }
-          else
-          {
-            config.cpu_core = previous;
-            std::lock_guard lock(dialog.mutex);
-            dialog.error = std::move(error);
-          }
-        }
-        if (selected)
-          ImGui::SetItemDefaultFocus();
-      }
-      arcade::EndSelector();
-    }
-    // What the cores are, under the pointer, so the page fits the window.
-    describe(std::string(Tr("JIT64 is the validated full-speed mode. StaticRecomp runs the "
-                                 "recompiled game code and is still being optimized.")) +
-             "\n" + Tr("Netplay: everyone plays with the host's CPU core."));
-    if (!cpu_core_override.empty())
-    {
-      ImGui::PushTextWrapPos(0.0f);
-      ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
-                         Format(Tr("MODERNGEKKO_STATICRECOMP=%s is set in the environment and "
-                                   "overrides this setting."),
-                                cpu_core_override.c_str())
-                             .c_str());
-      ImGui::PopTextWrapPos();
-    }
-    EndSection();
     BeginSection("##settings_language", Tr("LANGUAGE"));
     {
       const std::string previous = config.language;
